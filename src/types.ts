@@ -1,3 +1,105 @@
+export type VisualAnnotationIntent = "change" | "preserve";
+
+export interface VisualReferenceImage {
+  id: string;
+  url: string;
+  name?: string;
+}
+
+export interface VisualPointAnnotation {
+  id: string;
+  kind: "point";
+  x: number;
+  y: number;
+  intent: VisualAnnotationIntent;
+  text: string;
+  referenceImage?: VisualReferenceImage;
+}
+
+export interface VisualAreaAnnotation {
+  id: string;
+  kind: "area";
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  intent: VisualAnnotationIntent;
+  text: string;
+  referenceImage?: VisualReferenceImage;
+}
+
+export type VisualAnnotation = VisualPointAnnotation | VisualAreaAnnotation;
+
+export interface VisualMarkerCandidate {
+  id?: string;
+  url: string;
+  model?: string;
+  engineName?: string;
+  promptUsed?: string;
+  descriptionUsed?: string;
+  reasoning?: string;
+  timestamp: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  annotationsSnapshot?: VisualAnnotation[];
+  preserveRest?: boolean;
+  generalPrompt?: string;
+  generalReferencesSnapshot?: VisualReferenceImage[];
+}
+
+export interface VisualStudioCheckpoint {
+  baseImage: {
+    url: string;
+    naturalWidth?: number;
+    naturalHeight?: number;
+  };
+  annotations: VisualAnnotation[];
+  preserveRest: boolean;
+  generalPrompt?: string;
+  generalReferences?: VisualReferenceImage[];
+  updatedAt: string;
+}
+
+export interface VisualStudioAttempt {
+  id: string;
+  imageUrl: string;
+  baseImageUrl?: string;
+  model?: string;
+  engineName?: string;
+  promptUsed?: string;
+  descriptionUsed?: string;
+  reasoning?: string;
+  timestamp: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+  annotationsUsed?: VisualAnnotation[];
+  preserveRestUsed?: boolean;
+  generalPromptUsed?: string;
+  generalReferencesUsed?: VisualReferenceImage[];
+  /** Preserves experimental edits started on top of this unapproved attempt ("Continuar corrigindo") */
+  followUpDraft?: VisualStudioCheckpoint;
+}
+
+export interface VisualMarkerDraft {
+  baseImage: {
+    url: string;
+    naturalWidth?: number;
+    naturalHeight?: number;
+  };
+  annotations: VisualAnnotation[];
+  preserveRest: boolean;
+  generalPrompt?: string;
+  generalReferences?: VisualReferenceImage[];
+  candidate?: VisualMarkerCandidate;
+  /** Return checkpoint to the original working base & its markers before branching onto unapproved attempts */
+  originCheckpoint?: VisualStudioCheckpoint;
+  /** Currently active unapproved attempt ID when refining on top of an intermediate result */
+  activeAttemptId?: string;
+  /** Recoverable unapproved attempts (including results used to continue editing or arriving after Esc) */
+  unappliedAttempts?: VisualStudioAttempt[];
+  updatedAt: string;
+}
+
 export interface StudioChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -7,6 +109,11 @@ export interface StudioChatMessage {
   model?: string;
   promptUsed?: string;
   descriptionUsed?: string;
+  annotationsUsed?: VisualAnnotation[];
+  baseImageUrl?: string;
+  preserveRestUsed?: boolean;
+  generalPromptUsed?: string;
+  generalReferencesUsed?: VisualReferenceImage[];
   timestamp: string;
 }
 
@@ -35,6 +142,10 @@ export interface StoryboardScene {
   engineName?: string;
   renderTimeSeconds?: number;
   generationGuidelines?: string;
+  globalGenerationGuidelines?: string;
+  pendingBatchGuidelines?: string;
+  applyDirectivesOnRender?: boolean;
+  batchStyleOverrideApplied?: boolean;
   sceneStylePreference?: StylePreference;
   promptAiModel?: string;
   promptAiModelUsed?: string;
@@ -60,6 +171,7 @@ export interface StoryboardScene {
   disableImageStatus?: boolean;
   disablePromptStatus?: boolean;
   focalPoint?: { x: number; y: number };
+  visualMarkerDraft?: VisualMarkerDraft;
 }
 
 export type Scene = StoryboardScene;

@@ -1,11 +1,36 @@
 import { sceneDisplayNumber } from "./lib/sceneNumber";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import JSZip from "jszip";
-import { StoryboardScene, StylePreference, ArchivedImage, ConnectionGroup, ArtisticStyle, ImageVersion } from "./types";
+import { StoryboardScene, StylePreference, ArchivedImage, ConnectionGroup, ArtisticStyle, ImageVersion, VisualAnnotation, VisualMarkerDraft, VisualReferenceImage, VisualStudioAttempt } from "./types";
 import ScriptInputArea from "./components/ScriptInputArea";
 import StoryboardCard from "./components/StoryboardCard";
 import { SAMPLE_SCRIPTS } from "./data/samples";
-import { generateFCPXML, generateVegasXML, generateEDL, alignAudioToExistingScenes, getSceneFilename } from "./lib/timecodeUtils";
+import { generateFCPXML, generateVegasXML, generateEDL, alignAudioToExistingScenes, getSceneFilename, TimedWord } from "./lib/timecodeUtils";
+import {
+  mergeSceneAndGlobalGuidelines,
+  resolveEffectiveGlobalGuidelines,
+  shouldQueueScenePrompt,
+  resolvePromptModelRouting,
+  buildBatchImageRenderPrompt,
+  createQueueOperationController,
+} from "./lib/batchGenerationUtils";
+import {
+  resolveSplitDraftFields,
+  resolveMergeDraftFields,
+  type SplitDraftEdits,
+  type MergeDraftEdits,
+} from "./lib/editSessionUtils";
+import {
+  attemptFromCandidate,
+  beginContinueEditingOnCandidate,
+  buildUnifiedReferenceManifest,
+  buildVisualDirectionPrompt,
+  createCleanMarkerDraft,
+  dismissStudioDraftWithoutApproval,
+  markAttemptApprovedInDraft,
+  upsertUnappliedAttempt,
+} from "./lib/visualAnnotations";
+import type { UnifiedStudioGeneratePayload } from "./components/StudioVisualMarker";
 import { detectFaceFocalPoint } from "./lib/faceDetector";
 import { Sparkles, Film, Compass, Download, HelpCircle, RefreshCw, AlertCircle, AlertTriangle, Plus, Info, Key, Eye, EyeOff, Lock, Check, CheckCircle2, Loader2, FileText, Save, Upload, Undo, Redo, Settings, Sliders, History, X, Trash2, Image, Copy, Link as LinkIcon, Unlink, HardDrive, Cpu, Mic, Edit3, FolderOpen, Folder } from "lucide-react";
 import { getCachedImage, setCachedImage, getCacheSizeMB, clearCache } from "./lib/cacheStore";
@@ -14,7 +39,7 @@ import { motion, AnimatePresence } from "motion/react";
 import ProjectSaveMenu from "./components/ProjectSaveMenu";
 import ProjectOpenMenu from "./components/ProjectOpenMenu";
 import OpenAiTranscriptionModelRadios from "./components/OpenAiTranscriptionModelRadios";
-import { useProjectPersistence, DocumentResult, DocumentLocation } from "./lib/useProjectPersistence";
+import { useProjectPersistence, DocumentResult, DocumentLocation, documentRequest, isNetworkFetchError } from "./lib/useProjectPersistence";
 
 function setLocalStorageItemSafely(key: string, value: string): void {
   try {
@@ -47,6 +72,33 @@ function setLocalStorageItemSafely(key: string, value: string): void {
                   }
                   return v;
                 });
+              }
+              if (copy.visualMarkerDraft) {
+                copy.visualMarkerDraft = {
+                  ...copy.visualMarkerDraft,
+                  baseImage: copy.visualMarkerDraft.baseImage?.url?.startsWith("data:")
+                    ? { ...copy.visualMarkerDraft.baseImage, url: "" }
+                    : copy.visualMarkerDraft.baseImage,
+                  generalReferences: Array.isArray(copy.visualMarkerDraft.generalReferences)
+                    ? copy.visualMarkerDraft.generalReferences.filter((r: any) => !r?.url?.startsWith("data:"))
+                    : undefined,
+                  annotations: Array.isArray(copy.visualMarkerDraft.annotations)
+                    ? copy.visualMarkerDraft.annotations.map((ann: any) =>
+                        ann?.referenceImage?.url?.startsWith("data:")
+                          ? { ...ann, referenceImage: undefined }
+                          : ann
+                      )
+                    : [],
+                  candidate: copy.visualMarkerDraft.candidate?.url?.startsWith("data:")
+                    ? undefined
+                    : copy.visualMarkerDraft.candidate,
+                  originCheckpoint: copy.visualMarkerDraft.originCheckpoint?.baseImage?.url?.startsWith("data:")
+                    ? undefined
+                    : copy.visualMarkerDraft.originCheckpoint,
+                  unappliedAttempts: Array.isArray(copy.visualMarkerDraft.unappliedAttempts)
+                    ? copy.visualMarkerDraft.unappliedAttempts.filter((u: any) => !u?.imageUrl?.startsWith("data:"))
+                    : undefined,
+                };
               }
               return copy;
             });
@@ -156,6 +208,10 @@ export const getCanonicalImageKey = (item: { url?: string; sceneId?: string; let
   const urlStr = item;
   if (urlStr.includes("/imagens/")) {
     const filename = urlStr.split("/imagens/").pop()?.split("?")[0];
+    if (filename) return `file:${filename}`;
+  }
+  if (urlStr.includes("/assets/")) {
+    const filename = urlStr.split("/assets/").pop()?.split("?")[0];
     if (filename) return `file:${filename}`;
   }
   if (urlStr.startsWith("idb://")) {
@@ -287,9 +343,12 @@ export default function App() {
   });
   const [artisticStyles, setArtisticStyles] = useState<ArtisticStyle[]>(() => {
     try {
-      const saved = localStorage.getItem("ethos_artistic_styles");
+      const saved =
+        localStorage.getItem("ethos_artistic_styles") ||
+        localStorage.getItem("ethos_storyboard_artistic_styles");
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch (err) {
       console.error("Error loading artistic styles:", err);
@@ -888,6 +947,7 @@ export default function App() {
   const [originalAudioPath, setOriginalAudioPath] = useState<string | undefined>(() => {
     return localStorage.getItem("ethos_storyboard_original_audio_path") || undefined;
   });
+  const [audioTimedWords, setAudioTimedWords] = useState<TimedWord[]>([]);
   const [isAudioMissing, setIsAudioMissing] = useState(false);
   const midProjectAudioInputRef = useRef<HTMLInputElement>(null);
 
@@ -905,6 +965,9 @@ export default function App() {
     return localStorage.getItem("ethos_batch_image_model") || "gemini-2.5-flash-image";
   });
   
+  const [batchSelectedStyle, setBatchSelectedStyle] = useState<string>(() => {
+    return localStorage.getItem("ethos_batch_selected_style") || "keep";
+  });
   const [batchSelectedPromptTargetTool, setBatchSelectedPromptTargetTool] = useState<string>(() => {
     return localStorage.getItem("ethos_batch_target_tool") || "Nano Banana";
   });
@@ -1500,6 +1563,8 @@ const deriveFolderFromDate = (dateStr: string): string => {
     window.addEventListener("diariomaker-job", listener);
     return () => window.removeEventListener("diariomaker-job", listener);
   }, []);
+
+
   const hasActiveJobs = isGenerating || studioJobs.size > 0 || scenes.some(s => s.renderStatus === "queued" || s.renderStatus === "rendering");
   const requireIdle = () => { if (hasActiveJobs) throw new Error("Aguarde a geração terminar antes de trocar ou transferir o projeto."); };
 
@@ -1522,8 +1587,9 @@ const deriveFolderFromDate = (dateStr: string): string => {
     batchSelectedImageModel,
     audioNarrationUrl,
     originalAudioPath,
+    audioTimedWords,
     sessionImageArchive,
-  }), [scenes, stylePreference, projectName, scriptText, scriptReferenceImage, connectionGroups, selectedStyle, consecutiveNumbering, diaryDate, saveVersion, enabledPromptModels, enabledImageModels, openAiModel, openAiDalleModel, batchSelectedPromptModel, batchSelectedImageModel, audioNarrationUrl, originalAudioPath, sessionImageArchive]);
+  }), [scenes, stylePreference, projectName, scriptText, scriptReferenceImage, connectionGroups, selectedStyle, consecutiveNumbering, diaryDate, saveVersion, enabledPromptModels, enabledImageModels, openAiModel, openAiDalleModel, batchSelectedPromptModel, batchSelectedImageModel, audioNarrationUrl, originalAudioPath, audioTimedWords, sessionImageArchive]);
 
   const persistence = useProjectPersistence(
     persistenceSnapshot,
@@ -1561,19 +1627,32 @@ const deriveFolderFromDate = (dateStr: string): string => {
     if (isAnyModalOpen) {
       document.body.style.overflow = "hidden";
       const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
+        if (e.key === "Escape" && !e.defaultPrevented) {
           if (zoomedImageUrl) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
             setZoomedImageUrl(null);
             return;
           }
-          if (isGalleryOpen) setIsGalleryOpen(false);
-          if (showScriptModal) setShowScriptModal(false);
+          if (isGalleryOpen) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            setIsGalleryOpen(false);
+            return;
+          }
+          if (showScriptModal) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            setShowScriptModal(false);
+            return;
+          }
         }
       };
-      window.addEventListener("keydown", handleKeyDown);
+      // Capture phase so global top-level modals always intercept Escape before card edit sessions
+      window.addEventListener("keydown", handleKeyDown, true);
       return () => {
         document.body.style.overflow = "";
-        window.removeEventListener("keydown", handleKeyDown);
+        window.removeEventListener("keydown", handleKeyDown, true);
       };
     } else {
       document.body.style.overflow = "";
@@ -1704,6 +1783,14 @@ const deriveFolderFromDate = (dateStr: string): string => {
   const applyLoadedDocument = async (result: DocumentResult) => {
     const data = result.data;
     if (!data) return;
+    // Abort and invalidate any in-flight prompt, image, or visual-marker generations from the previous project
+    renderOpControllerRef.current.cancelAll();
+    promptOpControllerRef.current.cancelAll();
+    cancelAllMarkerOps();
+    activeRenderIdRef.current = null;
+    activePromptIdRef.current = null;
+    setActiveRenderId(null);
+    setActivePromptId(null);
     if (result.location) {
       if (result.location.name) setProjectName(result.location.name);
       setProjectFolder(result.location.id);
@@ -1713,6 +1800,7 @@ const deriveFolderFromDate = (dateStr: string): string => {
       ? decodeURIComponent(data.audioNarrationUrl.match(/[?&]path=([^&]+)/)?.[1] || "")
       : undefined);
     setOriginalAudioPath(loadedAudioPath);
+    setAudioTimedWords(Array.isArray(data.audioTimedWords) ? data.audioTimedWords : []);
     if (loadedAudioPath) {
       checkAudioPathExists(loadedAudioPath);
     } else {
@@ -1763,7 +1851,7 @@ const deriveFolderFromDate = (dateStr: string): string => {
       if (result && result.data) {
         await applyLoadedDocument(result);
         setIsHydrating(false);
-        setRecoveryCandidate(await persistence.recovery(result.location.id));
+        setRecoveryCandidate(await persistence.recovery(result.location.id, result));
         if (result.warning) {
           setNotification(`⚠️ ${result.warning}`);
         } else {
@@ -2022,7 +2110,11 @@ const deriveFolderFromDate = (dateStr: string): string => {
 
   // Robust Session Retrieval on mount from both server and local storage with IndexedDB hydration support
   useEffect(() => {
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setInterval> | undefined;
+
     const loadSavedSession = async () => {
+      if (cancelled) return;
       setIsHydrating(true);
       
       // Load configurations from server-side user_config.json
@@ -2061,18 +2153,39 @@ const deriveFolderFromDate = (dateStr: string): string => {
       let loadedSource: "disk" | "legacy" | "none" = "none";
 
       // A registered document is authoritative, including an empty one.
+      // Uses automatic retries and background /api/health reconnection if the local server is still booting or offline.
       try {
-        const response = await fetch("/api/project-documents/current");
-        if (!response.ok) throw new Error("Não foi possível abrir o projeto salvo. Tente novamente ou use Abrir.");
-        const currentDoc: DocumentResult | null = await response.json();
+        const currentDoc: DocumentResult | null = await documentRequest("/api/project-documents/current");
+        if (cancelled) return;
         if (currentDoc) {
           persistence.adopt(currentDoc);
           await applyLoadedDocument(currentDoc);
-          setRecoveryCandidate(await persistence.recovery(currentDoc.location.id));
+          setRecoveryCandidate(await persistence.recovery(currentDoc.location.id, currentDoc));
+          setError(null);
           setIsHydrating(false);
+          window.dispatchEvent(new CustomEvent("diariomaker-server-reconnected"));
           return;
         }
       } catch (err: any) {
+        if (cancelled) return;
+        if (isNetworkFetchError(err)) {
+          setError("Servidor local desconectado (http://localhost:3000). Inicie o DiarioMaker_Dev.bat — assim que o servidor iniciar, seu projeto e todas as imagens serão recarregados automaticamente.");
+          if (!reconnectTimer) {
+            reconnectTimer = setInterval(async () => {
+              if (cancelled) return;
+              try {
+                const health = await fetch("/api/health", { cache: "no-store" });
+                if (health.ok && !cancelled) {
+                  clearInterval(reconnectTimer);
+                  reconnectTimer = undefined;
+                  setError(null);
+                  void loadSavedSession();
+                }
+              } catch {}
+            }, 2500);
+          }
+          return;
+        }
         setError(err.message);
         return;
       }
@@ -2237,6 +2350,10 @@ const deriveFolderFromDate = (dateStr: string): string => {
     };
 
     loadSavedSession();
+    return () => {
+      cancelled = true;
+      if (reconnectTimer) clearInterval(reconnectTimer);
+    };
   }, []);
 
   // Synchronize all scene images (active or versioned) into the session image archive to ensure they are always present in the "Acervo Imagens"
@@ -2722,15 +2839,41 @@ Output MUST be valid JSON only, matching this schema exactly:
   };
 
   // Update specific fields of a scene, dynamically tracking prompt modifications and image version histories
-  const handleUpdateScene = (id: string, fields: Partial<StoryboardScene>, isEventAutosaveTrigger = false) => {
-    // Only push to history if a user-edited text field, guideline, or image URL is changing
-    const isUserEdit = fields.text !== undefined || fields.prompt !== undefined || fields.description !== undefined || fields.generatedImageUrl !== undefined || fields.generationGuidelines !== undefined;
+  const handleUpdateScene = (
+    id: string,
+    fields: Partial<StoryboardScene>,
+    isEventAutosaveTrigger = false,
+    versionMetadata?: { prompt?: string }
+  ) => {
+    const scene = scenes.find(s => s.id === id);
+    if (!scene) return;
+
+    const hasOwn = (key: keyof StoryboardScene) => Object.prototype.hasOwnProperty.call(fields, key);
+
+    // Skip pure no-op updates (e.g. debounce followed by onBlur with identical text) to prevent redundant Undo levels
+    const hasFieldChange = (Object.keys(fields) as Array<keyof StoryboardScene>).some((key) => {
+      const nextVal = fields[key];
+      const prevVal = scene[key];
+      if (key === "generationGuidelines" || key === "globalGenerationGuidelines") {
+        return (nextVal ?? "") !== (prevVal ?? "");
+      }
+      return nextVal !== prevVal;
+    });
+    if (!isEventAutosaveTrigger && !hasFieldChange) {
+      return;
+    }
+
+    // Only push to history if a user-edited text field, guideline (including explicit removal via undefined), or image URL actually changed value
+    const isUserEdit =
+      (hasOwn("text") && fields.text !== scene.text) ||
+      (hasOwn("prompt") && fields.prompt !== scene.prompt) ||
+      (hasOwn("description") && fields.description !== scene.description) ||
+      (hasOwn("generatedImageUrl") && (fields.generatedImageUrl ?? "") !== (scene.generatedImageUrl ?? "")) ||
+      (hasOwn("generationGuidelines") && (fields.generationGuidelines ?? "") !== (scene.generationGuidelines ?? "")) ||
+      (hasOwn("globalGenerationGuidelines") && (fields.globalGenerationGuidelines ?? "") !== (scene.globalGenerationGuidelines ?? ""));
     if (isUserEdit) {
       pushToHistory();
     }
-
-    const scene = scenes.find(s => s.id === id);
-    if (!scene) return;
 
     // Calculate updated image versions and letters
     let currentCount = scene.imageCount !== undefined ? scene.imageCount : 0;
@@ -2778,6 +2921,9 @@ Output MUST be valid JSON only, matching this schema exactly:
       }
     }
 
+    // Effective prompt to persist in image version history & archive (uses the exact rendered prompt when provided)
+    const effectiveVersionPrompt = versionMetadata?.prompt || fields.prompt || scene.prompt;
+
     // If the new active image is set and is not yet in versions
     if (fields.generatedImageUrl && !updatedVersions.some(v => isSameImage(v.url, fields.generatedImageUrl))) {
       const letter = getLetterFromIndex(currentCount);
@@ -2787,7 +2933,7 @@ Output MUST be valid JSON only, matching this schema exactly:
         id: Math.random().toString(36).substring(2, 9),
         url: fields.generatedImageUrl,
         timestamp: new Date().toLocaleTimeString(),
-        prompt: fields.prompt || scene.prompt,
+        prompt: effectiveVersionPrompt,
         model: fields.selectedModel || scene.selectedModel || "Desconhecido",
         engineName: fields.engineName || scene.engineName || "Geração",
         renderTimeSeconds: fields.renderTimeSeconds || scene.renderTimeSeconds,
@@ -2839,7 +2985,7 @@ Output MUST be valid JSON only, matching this schema exactly:
             timestamp: new Date().toLocaleTimeString(),
             sceneId: id,
             originalSceneNumber: scene.sceneNumber || "",
-            prompt: fields.prompt || scene.prompt || "",
+            prompt: effectiveVersionPrompt || "",
             text: fields.text || scene.text || "",
             model: fields.selectedModel || scene.selectedModel,
             engineName: fields.engineName || scene.engineName,
@@ -2882,12 +3028,20 @@ Output MUST be valid JSON only, matching this schema exactly:
       const nextScenes = prev.map((s) => {
         if (s.id === id) {
           const isPromptChanging = fields.prompt !== undefined && fields.prompt !== s.prompt;
+          const isGuidelinesChangingOnEmpty =
+            ((hasOwn("generationGuidelines") && (fields.generationGuidelines ?? "") !== (s.generationGuidelines ?? "")) ||
+              (hasOwn("globalGenerationGuidelines") && (fields.globalGenerationGuidelines ?? "") !== (s.globalGenerationGuidelines ?? ""))) &&
+            (!s.generatedImageUrl || !!s.disableImageStatus);
           return {
             ...s,
             ...fields,
             imageVersions: updatedVersions,
             imageCount: currentCount,
-            isPromptModified: isPromptChanging ? true : (fields.isPromptModified !== undefined ? fields.isPromptModified : s.isPromptModified)
+            isPromptModified: isPromptChanging
+              ? true
+              : (fields.isPromptModified !== undefined
+                  ? fields.isPromptModified
+                  : (isGuidelinesChangingOnEmpty ? false : s.isPromptModified))
           };
         }
         return s;
@@ -2919,10 +3073,423 @@ Output MUST be valid JSON only, matching this schema exactly:
   // State and Ref for sequential image rendering queue
   const [activeRenderId, setActiveRenderId] = useState<string | null>(null);
   const activeRenderIdRef = React.useRef<string | null>(null);
+  const renderOpControllerRef = React.useRef(createQueueOperationController());
 
   // State and Ref for sequential prompt generation queue
   const [activePromptId, setActivePromptId] = useState<string | null>(null);
   const activePromptIdRef = React.useRef<string | null>(null);
+  const promptOpControllerRef = React.useRef(createQueueOperationController());
+
+  // Background-safe Visual Marker (Direção Visual) runners per scene — survive closing Estúdio AI,
+  // never auto-replace scene.generatedImageUrl, and invalidate strictly on scene delete / project switch / unmount.
+  const markerOpControllersRef = React.useRef<Map<string, ReturnType<typeof createQueueOperationController>>>(new Map());
+  const [markerGeneratingScenes, setMarkerGeneratingScenes] = useState<Record<string, boolean>>({});
+  const [markerErrors, setMarkerErrors] = useState<Record<string, string>>({});
+
+  const cancelAllMarkerOps = () => {
+    markerOpControllersRef.current.forEach((ctrl) => ctrl.cancelAll());
+    markerOpControllersRef.current.clear();
+    setMarkerGeneratingScenes({});
+    setMarkerErrors({});
+  };
+
+  const cancelMarkerOpForScene = (sceneId: string) => {
+    const ctrl = markerOpControllersRef.current.get(sceneId);
+    if (ctrl) {
+      ctrl.cancelAll();
+      markerOpControllersRef.current.delete(sceneId);
+    }
+    setMarkerGeneratingScenes((prev) => {
+      if (!prev[sceneId]) return prev;
+      const next = { ...prev };
+      delete next[sceneId];
+      return next;
+    });
+  };
+
+  const handleUpdateMarkerDraft = (sceneId: string, nextDraft: VisualMarkerDraft | undefined) => {
+    handleUpdateScene(sceneId, { visualMarkerDraft: nextDraft }, true);
+  };
+
+  const handleRunVisualMarkerGeneration = async (
+    sceneId: string,
+    payload: UnifiedStudioGeneratePayload
+  ) => {
+    let controller = markerOpControllersRef.current.get(sceneId);
+    if (!controller) {
+      controller = createQueueOperationController();
+      markerOpControllersRef.current.set(sceneId, controller);
+    }
+    const op = controller.start(sceneId);
+    const originFolder = persistence.currentLocation()?.id || projectFolder;
+
+    setMarkerGeneratingScenes((prev) => ({ ...prev, [sceneId]: true }));
+    setMarkerErrors((prev) => {
+      if (!prev[sceneId]) return prev;
+      const next = { ...prev };
+      delete next[sceneId];
+      return next;
+    });
+    window.dispatchEvent(new CustomEvent("diariomaker-job", { detail: { id: `marker-${sceneId}`, active: true } }));
+
+    const resolveIdbIfNeeded = async (url?: string): Promise<string | undefined> => {
+      if (!url) return undefined;
+      if (!url.startsWith("idb://")) return url;
+      const cached = await getCachedImage(url.slice(6));
+      if (!cached) {
+        throw new Error("Uma imagem em cache local não foi encontrada. Recarregue a cena antes de gerar.");
+      }
+      return cached;
+    };
+
+    try {
+      const sceneSnapshot = scenes.find((s) => s.id === sceneId);
+      const requestBaseImageUrl = await resolveIdbIfNeeded(payload.baseImageUrl);
+
+      const resolvedGeneralRefs: VisualReferenceImage[] = [];
+      for (const ref of payload.generalReferences || []) {
+        const resolvedUrl = await resolveIdbIfNeeded(ref.url);
+        if (resolvedUrl) {
+          resolvedGeneralRefs.push({ ...ref, url: resolvedUrl });
+        }
+      }
+
+      const resolvedAnnotations: VisualAnnotation[] = [];
+      for (const ann of payload.annotations || []) {
+        if (ann.referenceImage?.url) {
+          const resolvedRefUrl = await resolveIdbIfNeeded(ann.referenceImage.url);
+          resolvedAnnotations.push({
+            ...ann,
+            referenceImage: resolvedRefUrl ? { ...ann.referenceImage, url: resolvedRefUrl } : undefined,
+          });
+        } else {
+          resolvedAnnotations.push(ann);
+        }
+      }
+
+      // Optional Prompt AI refinement when a prompt LLM model (not "direct") is selected AND there is a general chat message
+      let effectivePrompt = payload.prompt;
+      let refinedDescription: string | undefined = undefined;
+      let directorReasoning: string | undefined = undefined;
+
+      if (payload.promptModel && payload.promptModel !== "direct" && payload.generalPrompt.trim()) {
+        try {
+          const chatRouting = resolvePromptModelRouting({
+            scenePromptModel: payload.promptModel,
+            useOpenAiForPrompts,
+            defaultOpenAiModel: openAiModel,
+            defaultGeminiModel: "gemini-2.5-flash",
+            hasOpenAiKey: Boolean(openAiKey),
+          });
+          const isUsingOpenAi = chatRouting.provider === "openai";
+          const connectedScenes = sceneSnapshot?.connectionGroupId
+            ? scenes
+                .filter((s) => s.connectionGroupId === sceneSnapshot.connectionGroupId && s.id !== sceneId)
+                .map((s) => ({
+                  sceneNumber: s.sceneNumber,
+                  text: s.text,
+                  description: s.description,
+                  prompt: s.prompt,
+                  visualInstructionImage: s.visualInstructionImage,
+                }))
+            : [];
+
+          const chatRes = await fetch("/api/storyboard/chat-edit", {
+            method: "POST",
+            signal: op.signal,
+            headers: {
+              "Content-Type": "application/json",
+              ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
+              ...(isUsingOpenAi
+                ? {
+                    "x-use-openai": "true",
+                    ...(openAiKey ? { "x-openai-key": openAiKey } : {}),
+                    "x-openai-model": chatRouting.model,
+                  }
+                : {}),
+            },
+            body: JSON.stringify({
+              sceneText: sceneSnapshot?.text || "",
+              chatHistory: (sceneSnapshot?.chatHistory || []).slice(-6),
+              userMessage: payload.generalPrompt.trim(),
+              currentDescription: sceneSnapshot?.description || "",
+              currentPrompt: sceneSnapshot?.prompt || "",
+              stylePreference,
+              visualInstructionImage: resolvedGeneralRefs[0]?.url || sceneSnapshot?.visualInstructionImage,
+              currentImageUrl: requestBaseImageUrl,
+              customApiKey,
+              connectedScenes,
+              model: isUsingOpenAi ? `openai:${chatRouting.model}` : chatRouting.model,
+            }),
+          });
+          if (!controller.isCurrent(op.token)) return;
+          if (chatRes.ok) {
+            const editResult = await chatRes.json();
+            if (editResult?.newDescription) refinedDescription = editResult.newDescription;
+            if (editResult?.reasoning) directorReasoning = editResult.reasoning;
+            if (editResult?.newPrompt) {
+              const enrichedGeneral = `${payload.generalPrompt.trim()}\nDireção artística refinada: ${editResult.newPrompt}`;
+              effectivePrompt = buildVisualDirectionPrompt(payload.annotations, {
+                preserveRest: payload.preserveRest,
+                scenePrompt: editResult.newPrompt,
+                generalPrompt: enrichedGeneral,
+                generalReferences: payload.generalReferences,
+                hasBaseImage: Boolean(payload.baseImageUrl),
+              });
+            }
+          }
+        } catch (promptErr: any) {
+          if (!controller.isCurrent(op.token) || promptErr?.name === "AbortError") return;
+          console.warn("Refinamento opcional de prompt falhou; seguindo com pedido direto:", promptErr);
+        }
+      }
+
+      // Build strictly ordered & explicitly role-tagged reference manifest:
+      // 1. base -> 2. annotation_map (if annotations > 0) -> 3..k general_reference -> k+1..m annotation_reference (#N)
+      const referenceManifest = buildUnifiedReferenceManifest({
+        baseImageUrl: requestBaseImageUrl,
+        annotatedMapDataUrl: payload.annotatedMapDataUrl,
+        annotations: resolvedAnnotations,
+        generalReferences: resolvedGeneralRefs,
+      });
+
+      const response = await fetch("/api/storyboard/generate-image", {
+        method: "POST",
+        signal: op.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
+          ...(openAiKey
+            ? {
+                "x-openai-key": openAiKey,
+                "x-openai-dalle-model":
+                  payload.model === "gpt-image-2" || payload.model === "dall-e-3"
+                    ? payload.model
+                    : openAiDalleModel || "gpt-image-2",
+              }
+            : {}),
+        },
+        body: JSON.stringify({
+          prompt: effectivePrompt,
+          model: payload.model || "nano_banana",
+          referenceImages: referenceManifest.map((item) => ({
+            url: item.url,
+            role: item.role,
+            label: item.label,
+            ...(item.markerNumber ? { markerNumber: item.markerNumber } : {}),
+          })),
+          customApiKey,
+        }),
+      });
+
+      const data = await safeParseResponse(response, "Falha ao gerar candidato no Estúdio AI.");
+      if (!controller.isCurrent(op.token)) return;
+
+      const base64ImageUrl = data.imageUrl;
+      let serverDiskUrl = "";
+      try {
+        const imgSaveRes = await fetch("/api/storyboard/projects/save-image", {
+          method: "POST",
+          signal: op.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            folder: originFolder,
+            sceneId,
+            sceneNumber: sceneSnapshot?.sceneNumber || "",
+            imageUrl: base64ImageUrl,
+          }),
+        });
+        if (!controller.isCurrent(op.token)) return;
+        if (imgSaveRes.ok) {
+          const imgSaveData = await imgSaveRes.json();
+          if (imgSaveData.success && imgSaveData.url) {
+            serverDiskUrl = imgSaveData.url;
+          }
+        }
+      } catch (saveErr) {
+        if (!controller.isCurrent(op.token)) return;
+        console.warn("Erro ao salvar candidato do Estúdio AI no disco:", saveErr);
+      }
+
+      if (!controller.isCurrent(op.token)) return;
+
+      const finalCandidateUrl = serverDiskUrl || base64ImageUrl;
+      const timestamp = new Date().toLocaleTimeString();
+      const candidateId = `cand-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // Store result ONLY as candidate (and in chat history) — NEVER auto-replace scene.generatedImageUrl!
+      // Preserve current user draft (including an intentionally cleared `[]` annotations list!).
+      setScenes((prev) => {
+        const nextScenes = prev.map((s) => {
+          if (s.id !== sceneId) return s;
+
+          const candidateObj = {
+            id: candidateId,
+            url: finalCandidateUrl,
+            model: payload.model,
+            engineName: data.metadata?.engineName || payload.model,
+            promptUsed: effectivePrompt,
+            descriptionUsed: refinedDescription,
+            reasoning: directorReasoning,
+            timestamp,
+            annotationsSnapshot: payload.annotations,
+            preserveRest: payload.preserveRest,
+            generalPrompt: payload.generalPrompt,
+            generalReferencesSnapshot: payload.generalReferences,
+          };
+
+          const existingDraft = s.visualMarkerDraft;
+          const isStudioOpenForThisScene =
+            typeof activeStudioSceneIdRef === "undefined" || activeStudioSceneIdRef.current === sceneId;
+          const draftMatchesOrigin =
+            !existingDraft ||
+            !existingDraft.baseImage?.url ||
+            !payload.baseImageUrl ||
+            isSameImage(existingDraft.baseImage.url, payload.baseImageUrl);
+
+          const attemptObj = attemptFromCandidate(candidateObj, payload.baseImageUrl);
+          const nextUnappliedAttempts = upsertUnappliedAttempt(existingDraft?.unappliedAttempts, attemptObj);
+
+          const nextDraft: VisualMarkerDraft = draftMatchesOrigin
+            ? {
+                ...(existingDraft || createCleanMarkerDraft(payload.baseImageUrl || "", payload.preserveRest)),
+                baseImage: existingDraft?.baseImage?.url
+                  ? existingDraft.baseImage
+                  : { url: payload.baseImageUrl || "" },
+                // Strictly preserve existingDraft.annotations (even if user cleared it to `[]` while generating!)
+                annotations: existingDraft ? existingDraft.annotations : payload.annotations,
+                preserveRest: existingDraft ? existingDraft.preserveRest : payload.preserveRest,
+                generalPrompt: existingDraft ? (existingDraft.generalPrompt ?? "") : payload.generalPrompt,
+                generalReferences: existingDraft ? (existingDraft.generalReferences || []) : payload.generalReferences,
+                // If Studio is open on this scene, show candidate in comparator immediately; if closed via Esc, keep it in unappliedAttempts so reopening stays on original base!
+                candidate: isStudioOpenForThisScene ? candidateObj : undefined,
+                unappliedAttempts: nextUnappliedAttempts,
+                updatedAt: new Date().toISOString(),
+              }
+            : {
+                ...existingDraft,
+                // User already returned to original base (e.g. pressed Esc after continuing on candidate): keep original base intact and record late result in unappliedAttempts!
+                unappliedAttempts: nextUnappliedAttempts,
+                updatedAt: new Date().toISOString(),
+              };
+
+          const summaryParts: string[] = [];
+          if (payload.generalPrompt.trim()) summaryParts.push("pedido geral");
+          if (payload.annotations.length > 0) summaryParts.push(`${payload.annotations.length} marcação(ões)`);
+          if (payload.generalReferences.length > 0) summaryParts.push(`${payload.generalReferences.length} ref. geral(is)`);
+
+          const markerHistoryMsg = {
+            id: `msg-studio-${Date.now()}`,
+            role: "assistant" as const,
+            text: `🎯 Candidato gerado no Estúdio AI (${summaryParts.join(" + ") || "edição visual"}). Compare Antes/Depois e aplique via '✓ Usar na Cena'.`,
+            reasoning: directorReasoning,
+            imageUrl: finalCandidateUrl,
+            model: payload.model,
+            promptUsed: effectivePrompt,
+            descriptionUsed: refinedDescription,
+            annotationsUsed: payload.annotations,
+            baseImageUrl: payload.baseImageUrl,
+            preserveRestUsed: payload.preserveRest,
+            generalPromptUsed: payload.generalPrompt,
+            generalReferencesUsed: payload.generalReferences,
+            timestamp,
+          };
+
+          const nextChatHistory = [...(s.chatHistory || []), markerHistoryMsg];
+          const nextImageVersions = (s.imageVersions || []).map((v) =>
+            payload.baseImageUrl && isSameImage(v.url, payload.baseImageUrl)
+              ? { ...v, chatHistory: [...(v.chatHistory || []), markerHistoryMsg] }
+              : v
+          );
+
+          return {
+            ...s,
+            visualMarkerDraft: nextDraft,
+            chatHistory: nextChatHistory,
+            imageVersions: nextImageVersions,
+          };
+        });
+        setTimeout(() => triggerAutosave(nextScenes), 0);
+        return nextScenes;
+      });
+
+      const sceneIdx = scenes.findIndex((s) => s.id === sceneId);
+      const sceneNum = scenes[sceneIdx]?.sceneNumber || String(sceneIdx + 1).padStart(2, "0");
+      setNotification(`✓ Candidato do Estúdio AI pronto na cena #${sceneNum}! Compare Antes/Depois e aplique se desejar.`);
+    } catch (err: any) {
+      if (!controller.isCurrent(op.token) || err?.name === "AbortError") {
+        return;
+      }
+      const msg = err?.message || "Erro ao gerar candidato no Estúdio AI.";
+      setMarkerErrors((prev) => ({ ...prev, [sceneId]: msg }));
+      setError(`Estúdio AI: ${msg}`);
+    } finally {
+      if (controller.release(op.token)) {
+        setMarkerGeneratingScenes((prev) => {
+          const next = { ...prev };
+          delete next[sceneId];
+          return next;
+        });
+        window.dispatchEvent(new CustomEvent("diariomaker-job", { detail: { id: `marker-${sceneId}`, active: false } }));
+      }
+    }
+  };
+
+  const handleApplyMarkerCandidate = (sceneId: string, explicitAttempt?: VisualStudioAttempt) => {
+    const targetScene = scenes.find((s) => s.id === sceneId);
+    const candidate = explicitAttempt
+      ? {
+          url: explicitAttempt.imageUrl,
+          model: explicitAttempt.model,
+          engineName: explicitAttempt.engineName,
+          promptUsed: explicitAttempt.promptUsed,
+        }
+      : targetScene?.visualMarkerDraft?.candidate;
+    if (!targetScene || !candidate?.url) return;
+
+    const cleanedDraft = markAttemptApprovedInDraft(targetScene.visualMarkerDraft, candidate.url);
+
+    handleUpdateScene(
+      sceneId,
+      {
+        generatedImageUrl: candidate.url,
+        selectedModel: candidate.model || targetScene.selectedModel,
+        engineName: candidate.engineName || "Estúdio AI (Direção Visual)",
+        renderStatus: "completed",
+        renderError: undefined,
+        disableImageStatus: false,
+        isPromptModified: false,
+        ...(cleanedDraft ? { visualMarkerDraft: cleanedDraft } : {}),
+      },
+      true,
+      { prompt: candidate.promptUsed || targetScene.prompt }
+    );
+    setNotification("✓ Candidato do Estúdio AI aplicado como imagem ativa da cena!");
+  };
+
+  const handleContinueEditingMarkerCandidate = (sceneId: string) => {
+    const targetScene = scenes.find((s) => s.id === sceneId);
+    const draft = targetScene?.visualMarkerDraft;
+    if (!targetScene || !draft?.candidate?.url) return;
+
+    const nextDraft = beginContinueEditingOnCandidate(draft);
+    handleUpdateScene(sceneId, { visualMarkerDraft: nextDraft }, true);
+    setNotification("✓ Refinando sobre a tentativa (Esc volta à base original mantendo a tentativa recuperável).");
+  };
+
+  const handleDismissStudioDraft = (sceneId: string, latestDraft?: VisualMarkerDraft) => {
+    const targetScene = scenes.find((s) => s.id === sceneId);
+    const sourceDraft = latestDraft || targetScene?.visualMarkerDraft;
+    if (!sourceDraft) return;
+    const restoredDraft = dismissStudioDraftWithoutApproval(sourceDraft);
+    handleUpdateScene(sceneId, { visualMarkerDraft: restoredDraft }, true);
+  };
+
+  useEffect(() => () => {
+    renderOpControllerRef.current.cancelAll();
+    promptOpControllerRef.current.cancelAll();
+    cancelAllMarkerOps();
+  }, []);
 
   useEffect(() => {
     if (activePromptIdRef.current) return;
@@ -2938,10 +3505,13 @@ Output MUST be valid JSON only, matching this schema exactly:
         setScenes((prev) =>
           prev.map((s) => {
             if (s.promptQueueStatus === "completed" || s.promptQueueStatus === "failed") {
-              const shouldQueueImage = s.promptQueueStatus === "completed" && !!s.generateImageAfterPrompt;
+              const isCompleted = s.promptQueueStatus === "completed";
+              const shouldQueueImage = isCompleted && !!s.generateImageAfterPrompt;
               return {
                 ...s,
                 promptQueueStatus: undefined,
+                // Preserve pendingBatchGuidelines on failed prompt runs so retrying honors the original batch directives
+                ...(isCompleted ? { pendingBatchGuidelines: undefined } : {}),
                 generateImageAfterPrompt: undefined,
                 renderStatus: shouldQueueImage ? "queued" : s.renderStatus,
                 renderError: shouldQueueImage ? undefined : s.renderError
@@ -2961,6 +3531,7 @@ Output MUST be valid JSON only, matching this schema exactly:
       return;
     }
 
+    const promptOp = promptOpControllerRef.current.start(nextToGenerate.id);
     activePromptIdRef.current = nextToGenerate.id;
     setActivePromptId(nextToGenerate.id);
 
@@ -2970,15 +3541,27 @@ Output MUST be valid JSON only, matching this schema exactly:
     const runGeneratePrompt = async () => {
       try {
         let data;
-        const requestedModel = nextToGenerate.promptAiModel || "gemini-3.5-flash";
+        const promptRouting = resolvePromptModelRouting({
+          scenePromptModel: nextToGenerate.promptAiModel,
+          useOpenAiForPrompts,
+          defaultOpenAiModel: openAiModel,
+          defaultGeminiModel: "gemini-3.5-flash",
+          hasOpenAiKey: Boolean(openAiKey),
+        });
+        const requestedModel = promptRouting.model;
         const activeStyle = nextToGenerate.sceneStylePreference && nextToGenerate.sceneStylePreference !== "auto" 
           ? nextToGenerate.sceneStylePreference 
           : stylePreference;
         const resolvedStyleId = activeStyle === "auto" ? detectStylePreference(nextToGenerate.text) : activeStyle;
         const matchedStyle = artisticStyles.find(s => s.id === resolvedStyleId);
         const stylePrompt = matchedStyle ? matchedStyle.prompt : "";
+        const effectiveGlobalGuidelines = resolveEffectiveGlobalGuidelines(nextToGenerate);
+        const effectiveGuidelines = mergeSceneAndGlobalGuidelines(
+          nextToGenerate.generationGuidelines,
+          effectiveGlobalGuidelines
+        );
 
-        const isOllama = requestedModel === "ollama" || requestedModel.startsWith("ollama:");
+        const isOllama = promptRouting.provider === "ollama";
 
         if (isOllama) {
           // Local browser Ollama fetch!
@@ -3000,12 +3583,13 @@ Output MUST be valid JSON only, with no other text, markdown formatting or expla
           const userPromptText = `Narration Segment: "${nextToGenerate.text}"
 Style preference/Vibe: ${matchedStyle ? matchedStyle.name : (resolvedStyleId || "auto")}
 ${stylePrompt ? `Style Guidelines:\n${stylePrompt}` : ""}
-Guidelines/Critiques: ${nextToGenerate.generationGuidelines || ""}
+Guidelines/Critiques: ${effectiveGuidelines}
 Current Description: "${nextToGenerate.description || ""}"
 Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
           const ollamaResponse = await fetch(`${activeOllamaUrl}/api/generate`, {
             method: "POST",
+            signal: promptOp.signal,
             headers: {
               "Content-Type": "application/json"
             },
@@ -3059,13 +3643,14 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
           const response = await fetch("/api/storyboard/regenerate-scene", {
             method: "POST",
+            signal: promptOp.signal,
             headers: {
               "Content-Type": "application/json",
               ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
-              ...((useOpenAiForPrompts || requestedModel === "chatgpt" || requestedModel === "gpt-4o-mini" || requestedModel === "gpt-4o" || requestedModel?.startsWith("gpt-") || requestedModel?.includes("openai")) && openAiKey ? {
+              ...(promptRouting.provider === "openai" ? {
                 "x-use-openai": "true",
-                "x-openai-key": openAiKey,
-                "x-openai-model": (requestedModel?.startsWith("gpt-") ? requestedModel : openAiModel) || "gpt-4o-mini"
+                ...(openAiKey ? { "x-openai-key": openAiKey } : {}),
+                "x-openai-model": promptRouting.model
               } : {})
             },
             body: JSON.stringify({
@@ -3073,9 +3658,9 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               stylePreference,
               currentDescription: nextToGenerate.description,
               currentPrompt: nextToGenerate.prompt,
-              generationGuidelines: nextToGenerate.generationGuidelines || "",
+              generationGuidelines: effectiveGuidelines,
               sceneStylePreference: nextToGenerate.sceneStylePreference || "auto",
-              promptAiModel: requestedModel,
+              promptAiModel: promptRouting.provider === "openai" ? `openai:${promptRouting.model}` : promptRouting.model,
               promptTargetTool: nextToGenerate.promptTargetTool || "Nano Banana",
               customApiKey,
               connectedScenes: otherConnectedScenes,
@@ -3086,12 +3671,20 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           data = await safeParseResponse(response, "Fracasso na geração automática do prompt da cena.");
         }
 
-        const shouldQueueImage = !!nextToGenerate.generateImageAfterPrompt;
+        // Ignore late response if this prompt generation was invalidated (e.g. scene deleted or project switched)
+        if (!promptOpControllerRef.current.isCurrent(promptOp.token)) return;
+
+        const shouldQueueImage =
+          !!nextToGenerate.generateImageAfterPrompt &&
+          !promptOpControllerRef.current.isFollowUpSuppressed(promptOp.token);
         handleUpdateScene(nextToGenerate.id, {
           description: data.description || nextToGenerate.description,
           prompt: data.prompt || nextToGenerate.prompt,
           promptQueueStatus: undefined,
           promptError: undefined,
+          pendingBatchGuidelines: undefined,
+          applyDirectivesOnRender: undefined,
+          batchStyleOverrideApplied: undefined,
           generateImageAfterPrompt: undefined,
           renderStatus: shouldQueueImage ? "queued" : nextToGenerate.renderStatus,
           renderError: shouldQueueImage ? undefined : nextToGenerate.renderError,
@@ -3105,6 +3698,9 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           setNotification("✓ Prompt gerado com sucesso!");
         }
       } catch (err: any) {
+        if (!promptOpControllerRef.current.isCurrent(promptOp.token) || err?.name === "AbortError") {
+          return;
+        }
         console.error(`Prompt queue generator fail for ${nextToGenerate.id}:`, err);
         const errMsg = err.message || String(err);
         handleUpdateScene(nextToGenerate.id, {
@@ -3115,33 +3711,48 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
         const sceneIndex = scenes.findIndex((s) => s.id === nextToGenerate.id);
         setError(`Erro ao gerar prompt da cena #${sceneIndex !== -1 ? sceneIndex + 1 : "?"}: ${errMsg}`);
       } finally {
-        activePromptIdRef.current = null;
-        setActivePromptId(null);
+        if (promptOpControllerRef.current.release(promptOp.token)) {
+          activePromptIdRef.current = null;
+          setActivePromptId(null);
+        }
       }
     };
 
     runGeneratePrompt();
-  }, [scenes, customApiKey, stylePreference, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId]);
+  }, [scenes, customApiKey, stylePreference, artisticStyles, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId]);
 
-  // Cancel prompt generation queue status of a specific scene
+  // Cancel a pending (queued) prompt generation; if already generating at the AI provider, let it finish so work isn't wasted (suppressing follow-up image chaining)
   const handleCancelPromptQueue = (sceneId: string) => {
-    if (activePromptIdRef.current === sceneId || activePromptId === sceneId) {
-      activePromptIdRef.current = null;
-      setActivePromptId(null);
+    const isInFlight =
+      promptOpControllerRef.current.getActiveSceneId() === sceneId ||
+      activePromptIdRef.current === sceneId ||
+      activePromptId === sceneId;
+
+    if (isInFlight) {
+      promptOpControllerRef.current.suppressFollowUp(sceneId);
+      setScenes((prev) =>
+        prev.map((s) =>
+          s.id === sceneId ? { ...s, generateImageAfterPrompt: undefined } : s
+        )
+      );
+      setNotification("ℹ O prompt desta cena já está sendo gerado e será concluído (sem iniciar imagem em seguida).");
+      return;
     }
-    
+
     setScenes((prev) =>
       prev.map((s) => {
-        if (s.id === sceneId) {
+        if (s.id === sceneId && s.promptQueueStatus === "queued") {
           return {
             ...s,
-            promptQueueStatus: undefined
+            promptQueueStatus: undefined,
+            pendingBatchGuidelines: undefined,
+            generateImageAfterPrompt: undefined
           };
         }
         return s;
       })
     );
-    setNotification("✓ Fila de prompt cancelada para a cena.");
+    setNotification("✓ Cena removida da fila de prompts.");
   };
 
   useEffect(() => {
@@ -3152,7 +3763,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     const nextToRender = scenes.find((s) => s.renderStatus === "queued");
     if (!nextToRender) return;
 
-    // Set as active in both ref and state immediately
+    // Set as active in controller, ref and state immediately
+    const renderOp = renderOpControllerRef.current.start(nextToRender.id);
     activeRenderIdRef.current = nextToRender.id;
     setActiveRenderId(nextToRender.id);
 
@@ -3161,8 +3773,35 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
     const runRender = async () => {
       try {
+        let effectiveImagePrompt = nextToRender.prompt;
+        if (nextToRender.applyDirectivesOnRender) {
+          const activeStyle =
+            nextToRender.sceneStylePreference && nextToRender.sceneStylePreference !== "auto"
+              ? nextToRender.sceneStylePreference
+              : stylePreference;
+          const resolvedStyleId =
+            activeStyle === "auto" ? detectStylePreference(nextToRender.text) : activeStyle;
+          const matchedStyle = artisticStyles.find((st) => st.id === resolvedStyleId);
+          const effectiveGlobal = resolveEffectiveGlobalGuidelines(nextToRender);
+          const includeStyleDirective = Boolean(
+            nextToRender.batchStyleOverrideApplied ||
+              (nextToRender.sceneStylePreference && nextToRender.sceneStylePreference !== "auto")
+          );
+          effectiveImagePrompt = buildBatchImageRenderPrompt({
+            basePrompt: nextToRender.prompt,
+            sceneText: nextToRender.text,
+            styleId: resolvedStyleId,
+            styleName: matchedStyle?.name,
+            stylePrompt: matchedStyle?.prompt,
+            sceneGuidelines: nextToRender.generationGuidelines,
+            globalGuidelines: effectiveGlobal,
+            includeStyleDirective,
+          });
+        }
+
         const response = await fetch("/api/storyboard/generate-image", {
           method: "POST",
+          signal: renderOp.signal,
           headers: {
             "Content-Type": "application/json",
             ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
@@ -3172,7 +3811,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             } : {})
           },
           body: JSON.stringify({
-            prompt: nextToRender.prompt,
+            prompt: effectiveImagePrompt,
             model: nextToRender.selectedModel || "nano_banana",
             visualInstructionImage: nextToRender.visualInstructionImage,
             customApiKey
@@ -3199,12 +3838,16 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           throw new Error(data.error || "Erro de processamento.");
         }
 
+        // Ignore late response if this render was cancelled or superseded before finishing
+        if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
+
         // Salva a imagem fisicamente no diretório do projeto no servidor em segundo plano
         const base64ImageUrl = data.imageUrl;
         let serverDiskUrl = "";
         try {
           const imgSaveRes = await fetch("/api/storyboard/projects/save-image", {
             method: "POST",
+            signal: renderOp.signal,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               folder: persistence.currentLocation()?.id || projectFolder,
@@ -3213,6 +3856,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               imageUrl: base64ImageUrl
             })
           });
+          if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
           if (imgSaveRes.ok) {
             const imgSaveData = await imgSaveRes.json();
             if (imgSaveData.success && imgSaveData.url) {
@@ -3220,8 +3864,12 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             }
           }
         } catch (imgErr) {
+          if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
           console.warn("Erro ao salvar imagem fisicamente:", imgErr);
         }
+
+        // Final staleness guard before committing image & version metadata to scene state
+        if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
 
         handleUpdateScene(nextToRender.id, {
           generatedImageUrl: serverDiskUrl || base64ImageUrl,
@@ -3230,22 +3878,32 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           renderTimeSeconds: data.metadata?.renderTimeSeconds,
           renderStatus: "completed",
           renderError: !data.isAiGenerated ? (data.generationError || "Rascunho de Diretriz Visual") : undefined,
+          applyDirectivesOnRender: undefined,
+          batchStyleOverrideApplied: undefined,
+          pendingBatchGuidelines: undefined,
           isPromptModified: false
-        }, true);
+        }, true, { prompt: effectiveImagePrompt });
       } catch (err: any) {
+        if (!renderOpControllerRef.current.isCurrent(renderOp.token) || err?.name === "AbortError") {
+          return;
+        }
         console.error(`Render fail for ${nextToRender.id}:`, err);
+        // Preserve batch render directives (applyDirectivesOnRender, batchStyleOverrideApplied, pendingBatchGuidelines)
+        // so directly re-queuing the failed scene faithfully replays the original style & instructions.
         handleUpdateScene(nextToRender.id, {
           renderStatus: "failed",
           renderError: err.message || "Erro de conexão ao servidor."
         });
       } finally {
-        activeRenderIdRef.current = null;
-        setActiveRenderId(null);
+        if (renderOpControllerRef.current.release(renderOp.token)) {
+          activeRenderIdRef.current = null;
+          setActiveRenderId(null);
+        }
       }
     };
 
     runRender();
-  }, [scenes, customApiKey, openAiKey, openAiDalleModel, projectFolder, activeRenderId]);
+  }, [scenes, customApiKey, openAiKey, openAiDalleModel, projectFolder, stylePreference, artisticStyles, activeRenderId]);
 
   // Self-healing effect for orphaned queue states ("generating" or "rendering" but no active process lock)
   useEffect(() => {
@@ -3270,32 +3928,80 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     }
   }, [scenes, activePromptId, activeRenderId]);
 
-  // Cancel the rendering or queued status of a specific scene, unlocking the slot instantly
+  // Cancel a pending (queued) image render; if already rendering at the AI provider, let the in-flight image finish so it isn't lost
   const handleCancelRender = (sceneId: string) => {
-    // If it's the currently active render, clear the active lock so the next ones can run
-    if (activeRenderIdRef.current === sceneId || activeRenderId === sceneId) {
-      activeRenderIdRef.current = null;
-      setActiveRenderId(null);
+    const isInFlight =
+      renderOpControllerRef.current.getActiveSceneId() === sceneId ||
+      activeRenderIdRef.current === sceneId ||
+      activeRenderId === sceneId;
+
+    if (isInFlight) {
+      setNotification("ℹ A imagem desta cena já está sendo gerada e será concluída para não ser perdida.");
+      return;
     }
-    
+
     setScenes((prev) =>
       prev.map((s) => {
-        if (s.id === sceneId) {
+        if (s.id === sceneId && s.renderStatus === "queued") {
           return {
             ...s,
             renderStatus: "idle",
-            renderError: "Cancelado pelo usuário"
+            renderError: undefined,
+            applyDirectivesOnRender: undefined,
+            batchStyleOverrideApplied: undefined,
+            pendingBatchGuidelines: undefined
           };
         }
         return s;
       })
     );
-    
-    setNotification("✓ Geração de imagem cancelada. A cena foi destravada!");
+
+    setNotification("✓ Cena removida da fila de renderização.");
+  };
+
+  // Cancel all pending queued items (prompts and images) while letting any already in-flight operation finish and update its card
+  const handleCancelPendingQueue = () => {
+    const hasInFlightPrompt = Boolean(promptOpControllerRef.current.getActiveSceneId() || activePromptIdRef.current);
+    const hasInFlightRender = Boolean(renderOpControllerRef.current.getActiveSceneId() || activeRenderIdRef.current);
+
+    if (hasInFlightPrompt) {
+      promptOpControllerRef.current.suppressFollowUp();
+    }
+
+    setScenes((prev) =>
+      prev.map((s) => {
+        const next = { ...s };
+        if (s.renderStatus === "queued") {
+          next.renderStatus = "idle";
+          next.renderError = undefined;
+          next.applyDirectivesOnRender = undefined;
+          next.batchStyleOverrideApplied = undefined;
+          next.pendingBatchGuidelines = undefined;
+        }
+        if (s.promptQueueStatus === "queued") {
+          next.promptQueueStatus = undefined;
+          next.pendingBatchGuidelines = undefined;
+          next.generateImageAfterPrompt = undefined;
+        } else if (s.promptQueueStatus === "generating" || s.promptQueueStatus === "completed") {
+          // Keep the in-flight prompt running, but prevent it from chaining into a new image render
+          next.generateImageAfterPrompt = undefined;
+        }
+        return next;
+      })
+    );
+
+    if (hasInFlightPrompt || hasInFlightRender) {
+      setNotification("✓ Fila cancelada! A operação já em andamento será concluída para não perder o resultado.");
+    } else {
+      setShowQueuePanel(false);
+      setNotification("✓ Toda a fila de geração foi cancelada e limpa.");
+    }
   };
 
   // Add all scenes without images to the render queue with optional explicit image model selection
   const handleQueueAllPendingImages = (selectedModel?: string) => {
+    const hasBatchStyleOverride = batchSelectedStyle !== "keep";
+    const trimmedGlobal = batchGeneralInstructions.trim();
     let pendingCount = 0;
     const newScenes = scenes.map((s) => {
       const needsImage = !s.generatedImageUrl || s.disableImageStatus || batchForceGenerateImages;
@@ -3305,6 +4011,10 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           ...s, 
           renderStatus: "queued", 
           renderError: undefined,
+          applyDirectivesOnRender: true,
+          batchStyleOverrideApplied: hasBatchStyleOverride || undefined,
+          pendingBatchGuidelines: trimmedGlobal ? trimmedGlobal : undefined,
+          ...(hasBatchStyleOverride ? { sceneStylePreference: batchSelectedStyle as StylePreference } : {}),
           ...(selectedModel ? { selectedModel: selectedModel, promptTargetTool: batchSelectedPromptTargetTool } : {})
         } as StoryboardScene;
       }
@@ -3318,65 +4028,74 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     
     pushToHistory();
     setScenes(newScenes);
-    setNotification(`${pendingCount} cenas sem imagem foram adicionadas à fila de renderização (considerando configs de lote)!`);
+    setNotification(`${pendingCount} cenas foram adicionadas à fila de renderização (aplicando estilo e instruções ativas)!`);
     setShowQueuePanel(true);
   };
 
   // Generate prompts for empty scenes AND auto-queue images once prompts complete
   const handleGenerateAllEmptyPromptsAndImages = (promptModel?: string, imageModel?: string) => {
+    const hasBatchStyleOverride = batchSelectedStyle !== "keep";
+    const trimmedGlobal = batchGeneralInstructions.trim();
+    let promptCount = 0;
+    let imageOnlyCount = 0;
+
     pushToHistory();
     setScenes((prev) =>
       prev.map((s) => {
-        const isPlaceholderPrompt = !s.prompt || 
-          s.prompt.trim() === "" || 
-          s.prompt.includes("Aguardando") || 
-          s.prompt.includes("Cinematic landscape or scenery:") ||
-          s.description.includes("Aguardando") ||
-          s.description.includes("Cena extraída da narração em áudio") ||
-          s.isPromptModified === false;
-
-        const needsPrompt = isPlaceholderPrompt || batchForceGeneratePrompts;
+        const needsPrompt = shouldQueueScenePrompt(s, {
+          forceGeneratePrompts: batchForceGeneratePrompts,
+          hasBatchStyleOverride,
+          hasGlobalGuidelines: Boolean(trimmedGlobal),
+          promptsOnlyMode: false,
+        });
         const needsImage = !s.generatedImageUrl || s.disableImageStatus || batchForceGenerateImages;
 
         if (needsPrompt) {
+          promptCount++;
           return {
             ...s,
             promptQueueStatus: "queued",
             generateImageAfterPrompt: needsImage, // Will queue image after prompt is done
-            generationGuidelines: batchGeneralInstructions || s.generationGuidelines,
+            // Preserve per-cell s.generationGuidelines intact; merge global instructions non-destructively during generation
+            pendingBatchGuidelines: trimmedGlobal || undefined,
+            ...(hasBatchStyleOverride ? { sceneStylePreference: batchSelectedStyle as StylePreference } : {}),
             ...(promptModel ? { promptAiModel: promptModel } : {}),
             ...(imageModel ? { selectedModel: imageModel, promptTargetTool: batchSelectedPromptTargetTool } : {})
           };
         } else if (needsImage) {
+          imageOnlyCount++;
           return {
             ...s,
             renderStatus: "queued",
             renderError: undefined,
+            applyDirectivesOnRender: true,
+            batchStyleOverrideApplied: hasBatchStyleOverride || undefined,
+            pendingBatchGuidelines: trimmedGlobal ? trimmedGlobal : undefined,
+            ...(hasBatchStyleOverride ? { sceneStylePreference: batchSelectedStyle as StylePreference } : {}),
             ...(imageModel ? { selectedModel: imageModel, promptTargetTool: batchSelectedPromptTargetTool } : {})
           };
         }
         return s;
       })
     );
-    setNotification("✓ Prompts + Imagens enfileirados para as cenas (considerando configurações de lote)!");
+    setNotification(`✓ Lote enfileirado: ${promptCount} prompt(s) + imagens e ${imageOnlyCount} imagem(ns) direta(s) (instruções de cada célula preservadas)!`);
     setShowQueuePanel(true);
   };
 
   // Generate prompts ONLY for empty/placeholder scenes (without generating images)
   const handleGenerateAllEmptyPromptsOnly = (promptModel?: string) => {
+    const hasBatchStyleOverride = batchSelectedStyle !== "keep";
+    const trimmedGlobal = batchGeneralInstructions.trim();
     pushToHistory();
     let count = 0;
     setScenes((prev) =>
       prev.map((s) => {
-        const isPlaceholderPrompt = !s.prompt || 
-          s.prompt.trim() === "" || 
-          s.prompt.includes("Aguardando") || 
-          s.prompt.includes("Cinematic landscape or scenery:") ||
-          s.description.includes("Aguardando") ||
-          s.description.includes("Cena extraída da narração em áudio") ||
-          s.isPromptModified === false;
-
-        const needsPrompt = isPlaceholderPrompt || batchForceGeneratePrompts;
+        const needsPrompt = shouldQueueScenePrompt(s, {
+          forceGeneratePrompts: batchForceGeneratePrompts,
+          hasBatchStyleOverride,
+          hasGlobalGuidelines: Boolean(trimmedGlobal),
+          promptsOnlyMode: true,
+        });
 
         if (needsPrompt) {
           count++;
@@ -3384,7 +4103,9 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             ...s,
             promptQueueStatus: "queued",
             generateImageAfterPrompt: false,
-            generationGuidelines: batchGeneralInstructions || s.generationGuidelines,
+            // Preserve per-cell s.generationGuidelines intact; merge global instructions non-destructively during generation
+            pendingBatchGuidelines: trimmedGlobal || undefined,
+            ...(hasBatchStyleOverride ? { sceneStylePreference: batchSelectedStyle as StylePreference } : {}),
             promptTargetTool: batchSelectedPromptTargetTool,
             ...(promptModel ? { promptAiModel: promptModel } : {})
           };
@@ -3392,32 +4113,52 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
         return s;
       })
     );
-    setNotification(`✓ Direção de Arte (Prompts) enfileirada para ${count} cenas (considerando configs)!`);
+    setNotification(`✓ Direção de Arte (Prompts) enfileirada para ${count} cena(s) (instruções de cada célula preservadas)!`);
     setShowQueuePanel(true);
   };
 
-  // Apply selected prompt and image models as defaults to ALL scenes in the project
+  // Apply selected style, prompt and image models as defaults to ALL scenes in the project
   const handleApplyBatchModelsToAllScenes = () => {
     if (!scenes || scenes.length === 0) return;
-    const promptName = batchSelectedPromptModel.includes("gpt") || batchSelectedPromptModel.includes("openai") ? "OpenAI (ChatGPT)" : "Google Gemini";
-    const imageName = batchSelectedImageModel === "gpt-image-2" ? "OpenAI GPT-Image 2" : batchSelectedImageModel === "imagen-3.0-generate-002" ? "Google Imagen 3" : batchSelectedImageModel === "imagen-3.0-fast-generate-001" ? "Google Fast Imagen 3" : "Google Nano Banana";
+    const promptName = batchSelectedPromptModel.includes("gpt") || batchSelectedPromptModel.includes("openai")
+      ? `OpenAI (${batchSelectedPromptModel.replace(/^openai:/i, "")})`
+      : batchSelectedPromptModel.startsWith("ollama:")
+      ? `Ollama (${batchSelectedPromptModel.replace(/^ollama:/i, "")})`
+      : `Google (${batchSelectedPromptModel})`;
+    const imageName = batchSelectedImageModel === "gpt-image-2"
+      ? "OpenAI GPT-Image 2"
+      : batchSelectedImageModel === "imagen-3.0-generate-002"
+      ? "Google Imagen 3"
+      : batchSelectedImageModel === "imagen-3.0-fast-generate-001"
+      ? "Google Fast Imagen 3"
+      : batchSelectedImageModel;
+    const styleName = batchSelectedStyle === "keep"
+      ? "Manter individual de cada cartela"
+      : batchSelectedStyle === "auto"
+      ? "Auto (Detectar do Projeto)"
+      : (artisticStyles.find(st => st.id === batchSelectedStyle)?.name || batchSelectedStyle);
 
+    const trimmedGlobal = batchGeneralInstructions.trim();
     const confirmApply = window.confirm(
-      `Tem certeza que deseja aplicar estas configurações como padrão para TODAS as ${scenes.length} cartelas do projeto?\n\n• Modelo de Prompt: ${promptName}\n• Modelo de Imagem: ${imageName}\n• Ferramenta de Destino: ${batchSelectedPromptTargetTool}\n• Instruções: ${batchGeneralInstructions ? "Aplicadas" : "Nenhuma"}`
+      `Tem certeza que deseja aplicar estas configurações como padrão para TODAS as ${scenes.length} cartelas do projeto?\n\n• Estilo de Imagem: ${styleName}\n• Modelo de Prompt: ${promptName}\n• Modelo de Imagem: ${imageName}\n• Ferramenta de Destino: ${batchSelectedPromptTargetTool}\n• Instruções Globais: ${trimmedGlobal ? "Guardadas em campo separado (instruções individuais intactas e com prioridade máxima)" : "Limpar instrução global (mantém instruções individuais de cada cartela)"}`
     );
     if (!confirmApply) return;
 
     pushToHistory();
+    if (batchSelectedStyle !== "keep") {
+      setStylePreference(batchSelectedStyle as StylePreference);
+    }
     setScenes((prev) =>
       prev.map((s) => ({
         ...s,
         promptAiModel: batchSelectedPromptModel,
         selectedModel: batchSelectedImageModel,
         promptTargetTool: batchSelectedPromptTargetTool,
-        ...(batchGeneralInstructions ? { generationGuidelines: batchGeneralInstructions } : {})
+        ...(batchSelectedStyle !== "keep" ? { sceneStylePreference: batchSelectedStyle as StylePreference } : {}),
+        globalGenerationGuidelines: trimmedGlobal || undefined
       }))
     );
-    setNotification(`✓ Configurações de Modelos, Ferramentas e Instruções aplicadas a todas as ${scenes.length} cartelas do projeto!`);
+    setNotification(`✓ Padrão aplicado a todas as ${scenes.length} cartelas (instruções individuais e globais mantidas separadas)!`);
   };
 
   // Add all modified scenes or scenes needing rerun to the render queue
@@ -3483,10 +4224,11 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     return currentNum + "-next";
   };
 
-  // Split scene at index into two rows with the provided split text
-  const handleSplitScene = (index: number, part1: string, part2: string) => {
+  // Split scene at index into two rows with the provided split text (atomically preserving any unsaved draft edits in 1 Undo)
+  const handleSplitScene = (index: number, part1: string, part2: string, draftEdits?: SplitDraftEdits) => {
     pushToHistory();
     const originalScene = scenes[index];
+    const effectiveDraft = resolveSplitDraftFields(originalScene, draftEdits);
     const parentNum = originalScene.sceneNumber || String(index + 1);
     const isLastScene = index === scenes.length - 1;
 
@@ -3548,10 +4290,11 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     const newScene1: StoryboardScene = {
       id: `scene-split-${Date.now()}-1`,
       text: part1,
-      description: originalScene.description ? `(Parte 1) ${originalScene.description}` : "Diretrizes visuais para a primeira parte do split.",
-      prompt: originalScene.prompt || "",
+      description: effectiveDraft.description ? `(Parte 1) ${effectiveDraft.description}` : "Diretrizes visuais para a primeira parte do split.",
+      prompt: effectiveDraft.prompt || "",
       sceneNumber: scene1Num,
       generationGuidelines: originalScene.generationGuidelines || "",
+      globalGenerationGuidelines: originalScene.globalGenerationGuidelines,
       sceneStylePreference: originalScene.sceneStylePreference || "auto",
       promptAiModel: originalScene.promptAiModel || "gemini-3.5-flash",
       promptTargetTool: originalScene.promptTargetTool || "Nano Banana",
@@ -3577,10 +4320,11 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     const newScene2: StoryboardScene = {
       id: `scene-split-${Date.now()}-2`,
       text: part2,
-      description: originalScene.description ? `(Parte 2) ${originalScene.description}` : "Diretrizes visuais para a segunda parte do split.",
-      prompt: originalScene.prompt || "Aguardando novo prompt de imagem para a cena dividida...",
+      description: effectiveDraft.description ? `(Parte 2) ${effectiveDraft.description}` : "Diretrizes visuais para a segunda parte do split.",
+      prompt: effectiveDraft.prompt || "Aguardando novo prompt de imagem para a cena dividida...",
       sceneNumber: scene2Num,
       generationGuidelines: originalScene.generationGuidelines || "",
+      globalGenerationGuidelines: originalScene.globalGenerationGuidelines,
       sceneStylePreference: originalScene.sceneStylePreference || "auto",
       promptAiModel: originalScene.promptAiModel || "gemini-3.5-flash",
       promptTargetTool: originalScene.promptTargetTool || "Nano Banana",
@@ -3605,16 +4349,14 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     setNotification(`Cena dividida com êxito em dois quadros (${scene1Num} e ${scene2Num}).`);
   };
 
-  // Merge scene at index with the scene right below it (index + 1)
-  const handleMergeScene = (index: number) => {
+  // Merge scene at index with the scene right below it (index + 1), atomically incorporating draft edits in 1 Undo
+  const handleMergeScene = (index: number, draftEdits?: MergeDraftEdits) => {
     if (index < 0 || index >= scenes.length - 1) return;
     pushToHistory();
     const current = scenes[index];
     const next = scenes[index + 1];
 
-    const mergedText = `${current.text} ${next.text}`.trim();
-    const mergedDescription = `Cena unificada. Comp: ${current.description} Seguido por: ${next.description}`;
-    const mergedPrompt = current.prompt || next.prompt; // Keep current first as core directive
+    const { mergedText, mergedDescription, mergedPrompt } = resolveMergeDraftFields(current, next, draftEdits);
 
     const num1 = current.sceneNumber || String(index + 1);
     const num2 = next.sceneNumber || String(index + 2);
@@ -3673,6 +4415,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       prompt: mergedPrompt,
       sceneNumber: num1,
       generationGuidelines: current.generationGuidelines || next.generationGuidelines || "",
+      globalGenerationGuidelines: current.globalGenerationGuidelines || next.globalGenerationGuidelines,
       sceneStylePreference: current.sceneStylePreference || next.sceneStylePreference || "auto",
       promptAiModel: current.promptAiModel || next.promptAiModel || "gemini-3.5-flash",
       promptTargetTool: current.promptTargetTool || next.promptTargetTool || "Nano Banana",
@@ -3705,6 +4448,18 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
   // Delete scene
   const handleDeleteScene = (index: number) => {
+    const deletedScene = scenes[index];
+    if (deletedScene) {
+      if (renderOpControllerRef.current.cancel(deletedScene.id) || activeRenderIdRef.current === deletedScene.id) {
+        activeRenderIdRef.current = null;
+        setActiveRenderId(null);
+      }
+      if (promptOpControllerRef.current.cancel(deletedScene.id) || activePromptIdRef.current === deletedScene.id) {
+        activePromptIdRef.current = null;
+        setActivePromptId(null);
+      }
+      cancelMarkerOpForScene(deletedScene.id);
+    }
     pushToHistory();
     const updated = scenes.filter((_, idx) => idx !== index);
     setScenes(updated);
@@ -3998,6 +4753,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
       // Align timecodes safely in memory
       if (Array.isArray(audioData.timedWords) && audioData.timedWords.length > 0 && Array.isArray(createdScenes) && createdScenes.length > 0) {
+        if (typeof setAudioTimedWords === "function") setAudioTimedWords(audioData.timedWords);
         const aligned = alignAudioToExistingScenes(createdScenes, audioData.timedWords);
         setScenes(aligned);
         setNotification("✓ Narração transcrevida e timecodes sincronizados com sucesso!");
@@ -4045,6 +4801,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       if (data.audioUrl) setAudioNarrationUrl(data.audioUrl);
 
       if (data.timedWords && scenes.length > 0) {
+        setAudioTimedWords(data.timedWords);
         const alignedScenes = alignAudioToExistingScenes(scenes, data.timedWords);
         setScenes(alignedScenes);
         setNotification("✓ Narração em áudio alinhada com sucesso! Timecodes gerados para todas as cenas.");
@@ -4084,6 +4841,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           
           setAudioNarrationUrl(streamUrl);
           setOriginalAudioPath(data.filePath);
+          setAudioTimedWords([]);
           setIsAudioMissing(false);
           try {
             if (projectName) {
@@ -4106,14 +4864,13 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     }
   };
 
-  // Re-sync all current scene timecodes with audio narration using N-Gram matcher
+  // Re-sync all current scene timecodes with audio narration using locality-first sequence alignment
   const handleResyncCurrentProjectAudio = async () => {
     if (!scenes || scenes.length === 0) {
       setNotification("Nenhuma cena disponível para re-sincronizar.");
       return;
     }
     setIsGenerating(true);
-    setNotification("🎙️ Re-processando áudio do projeto e calculando timecodes N-Gram de 8 palavras...");
 
     try {
       const cleanedScenes = scenes.map(s => ({
@@ -4124,84 +4881,121 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
         endTime: undefined
       }));
 
+      // Fast path: if full word-level timestamps are already cached in this project, re-align immediately
+      if (Array.isArray(audioTimedWords) && audioTimedWords.length > 0) {
+        const aligned = alignAudioToExistingScenes(cleanedScenes, audioTimedWords);
+        setScenes(aligned);
+        setTimeout(() => triggerAutosave(aligned), 0);
+        setNotification("✓ Timecodes re-sincronizados instantaneamente com base nas palavras transcritas do projeto!");
+        return;
+      }
+
+      setNotification("🎙️ Re-processando áudio do projeto e recalculando timecodes exatos...");
+
       const projName = projectName || "meu-projeto";
-      const formData = new FormData();
-      formData.append("projectName", projName);
-      if (persistence.currentLocation()) formData.append("documentId", persistence.currentLocation()!.id);
-
-      // 1. Check if audioNarrationUrl is available in memory or localStorage
       const currentAudioUrl = audioNarrationUrl || localStorage.getItem(`ethos_storyboard_audio_url_${projName}`) || localStorage.getItem("ethos_storyboard_audio_url");
+      const resolvedAudioPath =
+        originalAudioPath ||
+        (currentAudioUrl && currentAudioUrl.includes("stream-local-audio?path=")
+          ? decodeURIComponent(currentAudioUrl.match(/[?&]path=([^&]+)/)?.[1] || "")
+          : undefined);
 
-      if (currentAudioUrl) {
-        if (currentAudioUrl.startsWith("data:audio")) {
-          try {
-            const parts = currentAudioUrl.split(",");
-            const mimeMatch = parts[0].match(/:(.*?);/);
-            const mime = mimeMatch ? mimeMatch[1] : "audio/wav";
-            const bstr = atob(parts[1]);
-            let n = bstr.length;
-            const u8arr = new Uint8Array(n);
-            while (n--) {
-              u8arr[n] = bstr.charCodeAt(n);
-            }
-            const audioBlob = new Blob([u8arr], { type: mime });
-            formData.append("audio", audioBlob, "narration.wav");
-          } catch (e) {
-            console.warn("Failed to parse data URL audio blob:", e);
-          }
-        } else if (currentAudioUrl.startsWith("blob:") || currentAudioUrl.startsWith("/api/projects") || currentAudioUrl.startsWith("/api/project-documents/")) {
-          try {
-            const blobRes = await fetch(currentAudioUrl);
-            if (blobRes.ok) {
-              const audioBlob = await blobRes.blob();
+      const useOpenAiForResync = Boolean(useOpenAiForPrompts || openAiKey);
+      const audioEngine = useOpenAiForResync ? "openai" : "gemini";
+      const resyncHeaders: Record<string, string> = {
+        ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
+        ...(useOpenAiForResync ? {
+          "x-use-openai": "true",
+          ...(openAiKey ? { "x-openai-key": openAiKey } : {}),
+          "x-openai-model": openAiModel,
+          "x-openai-audio-model": "whisper-1"
+        } : {})
+      };
+
+      let response: Response;
+
+      if (resolvedAudioPath) {
+        response = await fetch("/api/storyboard/transcribe-audio", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...resyncHeaders
+          },
+          body: JSON.stringify({
+            audioPath: resolvedAudioPath,
+            projectName: projName,
+            documentId: persistence.currentLocation()?.id,
+            engine: audioEngine,
+            audioModel: "whisper-1"
+          })
+        });
+      } else {
+        const formData = new FormData();
+        formData.append("projectName", projName);
+        if (persistence.currentLocation()) formData.append("documentId", persistence.currentLocation()!.id);
+        formData.append("engine", audioEngine);
+        formData.append("audioModel", "whisper-1");
+
+        if (currentAudioUrl) {
+          if (currentAudioUrl.startsWith("data:audio")) {
+            try {
+              const parts = currentAudioUrl.split(",");
+              const mimeMatch = parts[0].match(/:(.*?);/);
+              const mime = mimeMatch ? mimeMatch[1] : "audio/wav";
+              const bstr = atob(parts[1]);
+              let n = bstr.length;
+              const u8arr = new Uint8Array(n);
+              while (n--) {
+                u8arr[n] = bstr.charCodeAt(n);
+              }
+              const audioBlob = new Blob([u8arr], { type: mime });
               formData.append("audio", audioBlob, "narration.wav");
+            } catch (e) {
+              console.warn("Failed to parse data URL audio blob:", e);
             }
-          } catch (blobErr) {
-            console.warn("Failed to fetch audio blob for re-sync:", blobErr);
+          } else if (currentAudioUrl.startsWith("blob:") || currentAudioUrl.startsWith("/api/projects") || currentAudioUrl.startsWith("/api/project-documents/")) {
+            try {
+              const blobRes = await fetch(currentAudioUrl);
+              if (blobRes.ok) {
+                const audioBlob = await blobRes.blob();
+                formData.append("audio", audioBlob, "narration.wav");
+              }
+            } catch (blobErr) {
+              console.warn("Failed to fetch audio blob for re-sync:", blobErr);
+            }
           }
         }
+
+        response = await fetch("/api/storyboard/transcribe-audio", {
+          method: "POST",
+          headers: resyncHeaders,
+          body: formData
+        });
       }
 
-      // 2. Stream FormData to transcribe-audio endpoint
-      const response = await fetch(`/api/storyboard/transcribe-audio`, {
-        method: "POST",
-        headers: { ...(customApiKey ? { "x-gemini-key": customApiKey } : {}) },
-        body: formData
-      });
-
-      if (response.ok) {
-        const audioData = await response.json();
-        if (audioData.audioUrl) {
-          setAudioNarrationUrl(audioData.audioUrl);
-          localStorage.setItem(`ethos_storyboard_audio_url_${projName}`, audioData.audioUrl);
-        }
-        if (audioData.timedWords && Array.isArray(audioData.timedWords) && audioData.timedWords.length > 0) {
-          const aligned = alignAudioToExistingScenes(cleanedScenes, audioData.timedWords);
-          setScenes(aligned);
-          setTimeout(() => triggerAutosave(aligned), 0);
-          setNotification("✓ Todos os timecodes do projeto foram re-sincronizados com 100% de precisão e salvos!");
-          return;
-        }
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || `Falha ao re-transcrever áudio (HTTP ${response.status}).`);
       }
 
-      // Fallback: organize scenes sequentially if no audio transcription returned
-      const fallbackAligned = alignAudioToExistingScenes(cleanedScenes, []);
-      setScenes(fallbackAligned);
-      setTimeout(() => triggerAutosave(fallbackAligned), 0);
-      setNotification("✓ Timecodes organizados em sequência com sucesso!");
+      const audioData = await response.json();
+      if (audioData.audioUrl) {
+        setAudioNarrationUrl(audioData.audioUrl);
+        localStorage.setItem(`ethos_storyboard_audio_url_${projName}`, audioData.audioUrl);
+      }
+      if (audioData.timedWords && Array.isArray(audioData.timedWords) && audioData.timedWords.length > 0) {
+        setAudioTimedWords(audioData.timedWords);
+        const aligned = alignAudioToExistingScenes(cleanedScenes, audioData.timedWords);
+        setScenes(aligned);
+        setTimeout(() => triggerAutosave(aligned), 0);
+        setNotification("✓ Todos os timecodes do projeto foram re-sincronizados com precisão e salvos!");
+        return;
+      }
+
+      throw new Error("A transcrição não retornou marcações de tempo por palavra. Verifique se o modelo Whisper está habilitado.");
     } catch (err: any) {
       console.warn("Re-sync audio failed:", err);
-      const cleanedScenes = scenes.map(s => ({
-        ...s,
-        wordStartIndex: undefined,
-        wordEndIndex: undefined,
-        startTime: undefined,
-        endTime: undefined
-      }));
-      const fallbackAligned = alignAudioToExistingScenes(cleanedScenes, []);
-      setScenes(fallbackAligned);
-      setTimeout(() => triggerAutosave(fallbackAligned), 0);
-      setNotification("✓ Timecodes re-organizados em sequência!");
+      setError(`Erro ao re-sincronizar timecodes: ${err?.message || err}`);
     } finally {
       setIsGenerating(false);
     }
@@ -4389,6 +5183,117 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             zip.file(fileName, viBlob);
             clonedScene.visualInstructionImage = fileName;
           }
+        }
+
+        // Pack visualMarkerDraft media (base, candidate, general refs, per-marker refs)
+        const packUrl = async (url: string | undefined, suffix: string): Promise<string | undefined> => {
+          if (!url) return url;
+          const b = await fetchImageAsBlob(url);
+          if (!b) return url;
+          const fileName = `images/${s.id}_${suffix}.png`;
+          zip.file(fileName, b);
+          return fileName;
+        };
+
+        if (s.visualMarkerDraft) {
+          const draftCopy: any = { ...s.visualMarkerDraft };
+          if (draftCopy.baseImage?.url) {
+            draftCopy.baseImage = {
+              ...draftCopy.baseImage,
+              url: (await packUrl(draftCopy.baseImage.url, "marker_base")) || draftCopy.baseImage.url,
+            };
+          }
+          if (draftCopy.candidate?.url) {
+            draftCopy.candidate = {
+              ...draftCopy.candidate,
+              url: (await packUrl(draftCopy.candidate.url, "marker_candidate")) || draftCopy.candidate.url,
+            };
+          }
+          if (Array.isArray(draftCopy.generalReferences)) {
+            draftCopy.generalReferences = await Promise.all(
+              draftCopy.generalReferences.map(async (ref: any, rIdx: number) => ({
+                ...ref,
+                url: (await packUrl(ref.url, `marker_gref_${rIdx}`)) || ref.url,
+              }))
+            );
+          }
+          if (Array.isArray(draftCopy.annotations)) {
+            draftCopy.annotations = await Promise.all(
+              draftCopy.annotations.map(async (ann: any, aIdx: number) =>
+                ann.referenceImage?.url
+                  ? {
+                      ...ann,
+                      referenceImage: {
+                        ...ann.referenceImage,
+                        url: (await packUrl(ann.referenceImage.url, `marker_aref_${aIdx}`)) || ann.referenceImage.url,
+                      },
+                    }
+                  : ann
+              )
+            );
+          }
+          if (draftCopy.originCheckpoint) {
+            const oc = { ...draftCopy.originCheckpoint };
+            if (oc.baseImage?.url) oc.baseImage = { ...oc.baseImage, url: (await packUrl(oc.baseImage.url, "marker_oc_base")) || oc.baseImage.url };
+            if (Array.isArray(oc.generalReferences)) {
+              oc.generalReferences = await Promise.all(oc.generalReferences.map(async (ref: any, rIdx: number) => ({ ...ref, url: (await packUrl(ref.url, `marker_oc_gref_${rIdx}`)) || ref.url })));
+            }
+            if (Array.isArray(oc.annotations)) {
+              oc.annotations = await Promise.all(oc.annotations.map(async (ann: any, aIdx: number) => ann.referenceImage?.url ? { ...ann, referenceImage: { ...ann.referenceImage, url: (await packUrl(ann.referenceImage.url, `marker_oc_aref_${aIdx}`)) || ann.referenceImage.url } } : ann));
+            }
+            draftCopy.originCheckpoint = oc;
+          }
+          if (Array.isArray(draftCopy.unappliedAttempts)) {
+            draftCopy.unappliedAttempts = await Promise.all(
+              draftCopy.unappliedAttempts.map(async (att: any, uIdx: number) => {
+                const copyAtt = { ...att };
+                if (copyAtt.imageUrl) copyAtt.imageUrl = (await packUrl(copyAtt.imageUrl, `marker_att_${uIdx}`)) || copyAtt.imageUrl;
+                if (copyAtt.baseImageUrl) copyAtt.baseImageUrl = (await packUrl(copyAtt.baseImageUrl, `marker_att_base_${uIdx}`)) || copyAtt.baseImageUrl;
+                if (Array.isArray(copyAtt.generalReferencesUsed)) {
+                  copyAtt.generalReferencesUsed = await Promise.all(copyAtt.generalReferencesUsed.map(async (ref: any, rIdx: number) => ({ ...ref, url: (await packUrl(ref.url, `marker_att_${uIdx}_gref_${rIdx}`)) || ref.url })));
+                }
+                if (Array.isArray(copyAtt.annotationsUsed)) {
+                  copyAtt.annotationsUsed = await Promise.all(copyAtt.annotationsUsed.map(async (ann: any, aIdx: number) => ann.referenceImage?.url ? { ...ann, referenceImage: { ...ann.referenceImage, url: (await packUrl(ann.referenceImage.url, `marker_att_${uIdx}_aref_${aIdx}`)) || ann.referenceImage.url } } : ann));
+                }
+                return copyAtt;
+              })
+            );
+          }
+          clonedScene.visualMarkerDraft = draftCopy;
+        }
+
+        if (Array.isArray(s.chatHistory) && s.chatHistory.length > 0) {
+          clonedScene.chatHistory = await Promise.all(
+            s.chatHistory.map(async (msg: any, mIdx: number) => {
+              const msgCopy = { ...msg };
+              if (msgCopy.imageUrl) msgCopy.imageUrl = (await packUrl(msgCopy.imageUrl, `chat_img_${mIdx}`)) || msgCopy.imageUrl;
+              if (msgCopy.baseImageUrl) msgCopy.baseImageUrl = (await packUrl(msgCopy.baseImageUrl, `chat_base_${mIdx}`)) || msgCopy.baseImageUrl;
+              if (Array.isArray(msgCopy.generalReferencesUsed)) {
+                msgCopy.generalReferencesUsed = await Promise.all(
+                  msgCopy.generalReferencesUsed.map(async (ref: any, rIdx: number) => ({
+                    ...ref,
+                    url: (await packUrl(ref.url, `chat_${mIdx}_gref_${rIdx}`)) || ref.url,
+                  }))
+                );
+              }
+              if (Array.isArray(msgCopy.annotationsUsed)) {
+                msgCopy.annotationsUsed = await Promise.all(
+                  msgCopy.annotationsUsed.map(async (ann: any, aIdx: number) =>
+                    ann.referenceImage?.url
+                      ? {
+                          ...ann,
+                          referenceImage: {
+                            ...ann.referenceImage,
+                            url: (await packUrl(ann.referenceImage.url, `chat_${mIdx}_aref_${aIdx}`)) || ann.referenceImage.url,
+                          },
+                        }
+                      : ann
+                  )
+                );
+              }
+              return msgCopy;
+            })
+          );
         }
         
         return clonedScene;
@@ -4685,6 +5590,92 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               const base64 = await viFile.async("base64");
               clonedScene.visualInstructionImage = `data:image/png;base64,${base64}`;
             }
+          }
+
+          // 4. Unpack visualMarkerDraft & chatHistory reference images
+          const unpackUrl = async (url: string | undefined): Promise<string | undefined> => {
+            if (!url || !url.startsWith("images/")) return url;
+            const f = zip.file(url);
+            if (!f) return url;
+            const b64 = await f.async("base64");
+            return `data:image/png;base64,${b64}`;
+          };
+
+          if (clonedScene.visualMarkerDraft) {
+            const draftCopy = { ...clonedScene.visualMarkerDraft };
+            if (draftCopy.baseImage?.url) {
+              draftCopy.baseImage = { ...draftCopy.baseImage, url: await unpackUrl(draftCopy.baseImage.url) };
+            }
+            if (draftCopy.candidate?.url) {
+              draftCopy.candidate = { ...draftCopy.candidate, url: await unpackUrl(draftCopy.candidate.url) };
+            }
+            if (Array.isArray(draftCopy.generalReferences)) {
+              draftCopy.generalReferences = await Promise.all(
+                draftCopy.generalReferences.map(async (ref: any) => ({ ...ref, url: await unpackUrl(ref.url) }))
+              );
+            }
+            if (Array.isArray(draftCopy.annotations)) {
+              draftCopy.annotations = await Promise.all(
+                draftCopy.annotations.map(async (ann: any) =>
+                  ann.referenceImage?.url
+                    ? { ...ann, referenceImage: { ...ann.referenceImage, url: await unpackUrl(ann.referenceImage.url) } }
+                    : ann
+                )
+              );
+            }
+            if (draftCopy.originCheckpoint) {
+              const oc = { ...draftCopy.originCheckpoint };
+              if (oc.baseImage?.url) oc.baseImage = { ...oc.baseImage, url: await unpackUrl(oc.baseImage.url) };
+              if (Array.isArray(oc.generalReferences)) {
+                oc.generalReferences = await Promise.all(oc.generalReferences.map(async (ref: any) => ({ ...ref, url: await unpackUrl(ref.url) })));
+              }
+              if (Array.isArray(oc.annotations)) {
+                oc.annotations = await Promise.all(oc.annotations.map(async (ann: any) => ann.referenceImage?.url ? { ...ann, referenceImage: { ...ann.referenceImage, url: await unpackUrl(ann.referenceImage.url) } } : ann));
+              }
+              draftCopy.originCheckpoint = oc;
+            }
+            if (Array.isArray(draftCopy.unappliedAttempts)) {
+              draftCopy.unappliedAttempts = await Promise.all(
+                draftCopy.unappliedAttempts.map(async (att: any) => {
+                  const copyAtt = { ...att };
+                  if (copyAtt.imageUrl) copyAtt.imageUrl = await unpackUrl(copyAtt.imageUrl);
+                  if (copyAtt.baseImageUrl) copyAtt.baseImageUrl = await unpackUrl(copyAtt.baseImageUrl);
+                  if (Array.isArray(copyAtt.generalReferencesUsed)) {
+                    copyAtt.generalReferencesUsed = await Promise.all(copyAtt.generalReferencesUsed.map(async (ref: any) => ({ ...ref, url: await unpackUrl(ref.url) })));
+                  }
+                  if (Array.isArray(copyAtt.annotationsUsed)) {
+                    copyAtt.annotationsUsed = await Promise.all(copyAtt.annotationsUsed.map(async (ann: any) => ann.referenceImage?.url ? { ...ann, referenceImage: { ...ann.referenceImage, url: await unpackUrl(ann.referenceImage.url) } } : ann));
+                  }
+                  return copyAtt;
+                })
+              );
+            }
+            clonedScene.visualMarkerDraft = draftCopy;
+          }
+
+          if (Array.isArray(clonedScene.chatHistory)) {
+            clonedScene.chatHistory = await Promise.all(
+              clonedScene.chatHistory.map(async (msg: any) => {
+                const msgCopy = { ...msg };
+                if (msgCopy.imageUrl) msgCopy.imageUrl = await unpackUrl(msgCopy.imageUrl);
+                if (msgCopy.baseImageUrl) msgCopy.baseImageUrl = await unpackUrl(msgCopy.baseImageUrl);
+                if (Array.isArray(msgCopy.generalReferencesUsed)) {
+                  msgCopy.generalReferencesUsed = await Promise.all(
+                    msgCopy.generalReferencesUsed.map(async (ref: any) => ({ ...ref, url: await unpackUrl(ref.url) }))
+                  );
+                }
+                if (Array.isArray(msgCopy.annotationsUsed)) {
+                  msgCopy.annotationsUsed = await Promise.all(
+                    msgCopy.annotationsUsed.map(async (ann: any) =>
+                      ann.referenceImage?.url
+                        ? { ...ann, referenceImage: { ...ann.referenceImage, url: await unpackUrl(ann.referenceImage.url) } }
+                        : ann
+                    )
+                  );
+                }
+                return msgCopy;
+              })
+            );
           }
           
           return clonedScene;
@@ -5128,17 +6119,61 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             </div>
             
             <h3 className="text-sm sm:text-base font-serif tracking-widest uppercase text-white font-semibold">
-              Rascunho Não Salvo Detectado
+              Rascunho Local Diferente do Disco
             </h3>
             
             <p className="text-xs text-slate-300 leading-relaxed font-sans text-left bg-zinc-900/80 p-3.5 rounded-lg border border-zinc-800/80">
-              Há alterações locais em rascunho sem salvamento confirmado no disco. Deseja recuperar essas alterações em um novo arquivo ou descartá-las e continuar com a versão atual gravada no disco?
+              O navegador guardou um rascunho temporário que pode ter ficado pendente antes do último salvamento. Compare as duas versões abaixo antes de escolher:
             </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left text-[11px] font-mono">
+              <div className="bg-emerald-950/25 border border-emerald-700/40 rounded-lg p-3 space-y-1">
+                <div className="text-[10px] uppercase tracking-wider text-emerald-400 font-bold">Versão no Disco (Atual)</div>
+                <div className="text-white truncate" title={recoveryCandidate.diskProjectName || projectName}>
+                  {recoveryCandidate.diskProjectName || projectName || "Projeto atual"}
+                </div>
+                {recoveryCandidate.diskScenesCount !== undefined && (
+                  <div className="text-slate-300">
+                    {recoveryCandidate.diskScenesCount} cenas • {recoveryCandidate.diskImagesCount ?? 0} com imagem
+                  </div>
+                )}
+                {recoveryCandidate.diskUpdatedAt && (
+                  <div className="text-slate-400 text-[10px]">
+                    Salvo: {new Date(recoveryCandidate.diskUpdatedAt).toLocaleString()}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-amber-950/25 border border-[#D4AF37]/40 rounded-lg p-3 space-y-1">
+                <div className="text-[10px] uppercase tracking-wider text-[#D4AF37] font-bold">Rascunho do Navegador</div>
+                <div className="text-white truncate" title={recoveryCandidate.draftProjectName}>
+                  {recoveryCandidate.draftProjectName || "Rascunho"}
+                </div>
+                <div className="text-slate-300">
+                  {recoveryCandidate.draftScenesCount ?? (recoveryCandidate.state?.scenes?.length || 0)} cenas • {recoveryCandidate.draftImagesCount ?? 0} com imagem
+                </div>
+                {recoveryCandidate.savedAt && (
+                  <div className="text-slate-400 text-[10px]">
+                    Capturado: {new Date(recoveryCandidate.savedAt).toLocaleString()}
+                  </div>
+                )}
+              </div>
+            </div>
 
             <div className="flex flex-col sm:flex-row gap-3 pt-2">
               <button
                 type="button"
                 className="flex-1 py-2.5 px-4 bg-[#D4AF37] hover:bg-[#c49f30] text-black font-semibold text-xs uppercase tracking-wider font-mono rounded shadow transition-all cursor-pointer"
+                onClick={async () => {
+                  await persistence.discardDraft(recoveryCandidate.draftKey);
+                  setRecoveryCandidate(null);
+                }}
+              >
+                Continuar com a versão do disco
+              </button>
+              <button
+                type="button"
+                className="flex-1 py-2.5 px-4 border border-zinc-700 hover:border-[#D4AF37]/60 bg-zinc-900/60 hover:bg-zinc-800 text-slate-300 hover:text-white text-xs uppercase tracking-wider font-mono rounded transition-all cursor-pointer"
                 onClick={async () => {
                   try {
                     const result = await persistence.recoverDraft(recoveryCandidate.state, recoveryCandidate.draftKey);
@@ -5150,17 +6185,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                   }
                 }}
               >
-                Recuperar em novo arquivo
-              </button>
-              <button
-                type="button"
-                className="flex-1 py-2.5 px-4 border border-zinc-700 hover:border-zinc-500 bg-zinc-900/60 hover:bg-zinc-800 text-slate-300 hover:text-white text-xs uppercase tracking-wider font-mono rounded transition-all cursor-pointer"
-                onClick={async () => {
-                  await persistence.discardDraft(recoveryCandidate.draftKey);
-                  setRecoveryCandidate(null);
-                }}
-              >
-                Continuar com a versão do disco
+                Recuperar rascunho em novo arquivo
               </button>
             </div>
           </div>
@@ -5436,13 +6461,13 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                   <span className="text-[8px] ml-0.5">{showEmptyScenesSubMenu ? "▲" : "▼"}</span>
                 </button>
 
-                {/* Clean Radio Selection Dropdown Panel */}
+                {/* Clean Select-Block Configuration Dropdown Panel (matches bottom of each card) */}
                 {showEmptyScenesSubMenu && (
                   <div
                     ref={emptyScenesPanelRef}
                     id="empty-scenes-dropdown"
                     data-empty-scenes-panel="true"
-                    className="absolute right-0 top-full mt-1.5 z-50 bg-[#161616] border border-[#D4AF37]/50 rounded-lg p-3.5 shadow-2xl flex flex-col gap-3 min-w-[290px] sm:min-w-[330px] max-h-[calc(100vh-80px)] overflow-y-auto overscroll-contain animate-fadeIn text-left no-super-scroll"
+                    className="absolute right-0 top-full mt-1.5 z-50 bg-[#141414] border border-[#D4AF37]/50 rounded-lg p-3.5 shadow-2xl flex flex-col gap-3 min-w-[320px] sm:min-w-[430px] max-h-[calc(100vh-80px)] overflow-y-auto overscroll-contain animate-fadeIn text-left no-super-scroll"
                   >
                     <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
                       <span className="text-[10px] font-mono uppercase tracking-widest text-[#D4AF37] font-bold flex items-center gap-1.5">
@@ -5458,131 +6483,228 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       </button>
                     </div>
 
-                    {/* Radio Group 1: Modelo de Prompt (Texto) */}
-                    <div className="space-y-1.5 bg-[#111] p-2 rounded border border-zinc-800">
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-400 font-bold block">
-                        1. Modelo de IA para Prompts (Texto):
-                      </span>
-                      <div className="flex flex-col gap-1 max-h-36 overflow-y-auto pr-1 overscroll-contain">
-                        {enabledPromptModels.map((m) => {
-                          const isChecked = batchSelectedPromptModel === m;
-                          const priceInfo = getModelPriceInfo(m);
-                          return (
-                            <label key={m} className={`flex items-center gap-1.5 p-1.5 rounded border text-[9px] font-mono cursor-pointer transition-all ${isChecked ? "bg-[#D4AF37]/15 border-[#D4AF37] text-white font-bold" : "bg-[#181818] border-zinc-800 text-zinc-400 hover:border-zinc-700"}`} title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}`}>
-                              <input
-                                type="radio"
-                                name="batchPromptModel"
-                                value={m}
-                                checked={isChecked}
-                                onChange={() => updateBatchPromptModel(m)}
-                                className="accent-[#D4AF37]"
-                              />
-                              <span>
-                                {(() => {
-                                  const lower = m.toLowerCase();
-                                  if (lower.startsWith("ollama:") || lower.includes("ollama")) {
-                                    const raw = m.replace(/^ollama:/i, "").split(":")[0];
-                                    const short = raw.split("/").pop() || raw;
-                                    return `🦙 Ollama (${short})`;
-                                  }
-                                  if (lower.startsWith("gpt-") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("openai:")) {
-                                    return `🎨 OpenAI (${m.replace(/^openai:/i, "")})`;
-                                  }
-                                  return `♊ Google (${m})`;
-                                })()}
-                              </span>
-                            </label>
-                          );
-                        })}
+                    {/* 2x2 Select Blocks Grid (same interface as bottom of each card) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-[#101010] p-2.5 rounded border border-[#2b2b2b]">
+                      {/* Block 1: Estilo de Imagem */}
+                      <div className="space-y-1">
+                        <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">
+                          Estilo de Imagem (Cartelas)
+                        </label>
+                        <select
+                          value={batchSelectedStyle}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setBatchSelectedStyle(val);
+                            setLocalStorageItemSafely("ethos_batch_selected_style", val);
+                          }}
+                          className="w-full bg-[#050505] border border-[#333] hover:border-[#555] rounded px-2 py-1.5 text-xs text-[#E0D8D0] focus:outline-none focus:border-[#D4AF37]/50 cursor-pointer"
+                          title="Define o estilo artístico a aplicar nas cenas geradas ou em todas as cartelas"
+                        >
+                          <option value="keep">Manter estilo de cada cartela</option>
+                          <option value="auto">Auto (Detectar do Projeto)</option>
+                          {(artisticStyles && artisticStyles.length > 0 ? artisticStyles : [
+                            { id: "caravaggio", name: "✦ Caravaggio (Chiaroscuro)", prompt: "", autoDetectKeywords: "" },
+                            { id: "urban_realism", name: "❖ Realismo Urbano (Rústico)", prompt: "", autoDetectKeywords: "" }
+                          ]).map((st) => (
+                            <option key={st.id} value={st.id}>
+                              {st.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Block 2: Modelo de IA (Prompt) */}
+                      <div className="space-y-1">
+                        <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">
+                          Modelo de IA (Prompt)
+                        </label>
+                        <select
+                          value={batchSelectedPromptModel}
+                          onChange={(e) => updateBatchPromptModel(e.target.value)}
+                          className="w-full bg-[#050505] border border-[#333] hover:border-[#555] rounded px-2 py-1.5 text-xs text-[#E0D8D0] focus:outline-none focus:border-[#D4AF37]/50 cursor-pointer truncate"
+                          title={`Modelo de texto selecionado: ${batchSelectedPromptModel} | 💰 ${getModelPriceInfo(batchSelectedPromptModel).priceLabel}`}
+                        >
+                          {(() => {
+                            const allPromptOptions = enabledPromptModels.includes(batchSelectedPromptModel)
+                              ? enabledPromptModels
+                              : [batchSelectedPromptModel, ...enabledPromptModels];
+                            const googleModels = allPromptOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return !l.startsWith("ollama:") && !l.includes("ollama") && !l.startsWith("gpt-") && !l.startsWith("o1") && !l.startsWith("o3") && !l.startsWith("openai:");
+                            });
+                            const openAiModels = allPromptOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return l.startsWith("gpt-") || l.startsWith("o1") || l.startsWith("o3") || l.startsWith("openai:");
+                            });
+                            const localOllamaModels = allPromptOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return l.startsWith("ollama:") || l.includes("ollama");
+                            });
+                            return (
+                              <>
+                                {googleModels.length > 0 && (
+                                  <optgroup label="Google Gemini">
+                                    {googleModels.map((m) => (
+                                      <option key={m} value={m}>
+                                        ♊ {m}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {openAiModels.length > 0 && (
+                                  <optgroup label="OpenAI GPT">
+                                    {openAiModels.map((m) => (
+                                      <option key={m} value={m}>
+                                        🎨 {m.replace(/^openai:/i, "")}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {localOllamaModels.length > 0 && (
+                                  <optgroup label="Ollama Local">
+                                    {localOllamaModels.map((m) => {
+                                      const raw = m.replace(/^ollama:/i, "").split(":")[0];
+                                      const short = raw.split("/").pop() || raw;
+                                      return (
+                                        <option key={m} value={m}>
+                                          🦙 {short}
+                                        </option>
+                                      );
+                                    })}
+                                  </optgroup>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </select>
+                      </div>
+
+                      {/* Block 3: Modelo de IA (Imagem) */}
+                      <div className="space-y-1">
+                        <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">
+                          Modelo de IA (Imagem)
+                        </label>
+                        <select
+                          value={batchSelectedImageModel}
+                          onChange={(e) => updateBatchImageModel(e.target.value)}
+                          className="w-full bg-[#050505] border border-[#333] hover:border-[#555] rounded px-2 py-1.5 text-xs text-[#E0D8D0] focus:outline-none focus:border-[#D4AF37]/50 cursor-pointer truncate"
+                          title={`Modelo de imagem selecionado: ${batchSelectedImageModel} | 💰 ${getModelPriceInfo(batchSelectedImageModel).priceLabel}`}
+                        >
+                          {(() => {
+                            const allImgOptions = enabledImageModels.includes(batchSelectedImageModel)
+                              ? enabledImageModels
+                              : [batchSelectedImageModel, ...enabledImageModels];
+                            const formatImgLabel = (m: string) => {
+                              const lower = m.toLowerCase();
+                              if (lower.startsWith("ollama:") || lower.includes("ollama")) {
+                                const raw = m.replace(/^ollama:/i, "").split(":")[0];
+                                return `🦙 Ollama (${raw.split("/").pop() || raw})`;
+                              }
+                              if (m === "nano_banana") return "🍌 Nano Banana (NB2 Lite)";
+                              if (m === "nano_banana_pro") return "🍌 Nano Banana Pro (High Contrast)";
+                              if (m === "nano_banana_2") return "🍌 Nano Banana 2 (Fine Art)";
+                              if (m === "chatgpt_dalle3") return `🎨 OpenAI (${openAiDalleModel || "gpt-image-2"})`;
+                              if (m.startsWith("openai:") || m.startsWith("gpt-image") || m.startsWith("dall-e")) {
+                                return `🎨 OpenAI (${m.replace("openai:", "")})`;
+                              }
+                              return `♊ Google (${m})`;
+                            };
+                            const googleImgs = allImgOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return !l.startsWith("ollama:") && !l.includes("ollama") && l !== "chatgpt_dalle3" && !l.startsWith("openai:") && !l.startsWith("gpt-image") && !l.startsWith("dall-e");
+                            });
+                            const openAiImgs = allImgOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return l === "chatgpt_dalle3" || l.startsWith("openai:") || l.startsWith("gpt-image") || l.startsWith("dall-e");
+                            });
+                            const ollamaImgs = allImgOptions.filter((m) => {
+                              const l = m.toLowerCase();
+                              return l.startsWith("ollama:") || l.includes("ollama");
+                            });
+                            return (
+                              <>
+                                {googleImgs.length > 0 && (
+                                  <optgroup label="Google / Nano Banana">
+                                    {googleImgs.map((m) => (
+                                      <option key={m} value={m}>
+                                        {formatImgLabel(m)}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {openAiImgs.length > 0 && (
+                                  <optgroup label="OpenAI">
+                                    {openAiImgs.map((m) => (
+                                      <option key={m} value={m}>
+                                        {formatImgLabel(m)}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                {ollamaImgs.length > 0 && (
+                                  <optgroup label="Ollama Local">
+                                    {ollamaImgs.map((m) => (
+                                      <option key={m} value={m}>
+                                        {formatImgLabel(m)}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </select>
+                      </div>
+
+                      {/* Block 4: Ferramenta de Destino */}
+                      <div className="space-y-1">
+                        <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">
+                          Ferramenta de Destino
+                        </label>
+                        <select
+                          value={batchSelectedPromptTargetTool}
+                          onChange={(e) => {
+                            setBatchSelectedPromptTargetTool(e.target.value);
+                            setLocalStorageItemSafely("ethos_batch_target_tool", e.target.value);
+                          }}
+                          className="w-full bg-[#050505] border border-[#333] hover:border-[#555] rounded px-2 py-1.5 text-xs text-[#E0D8D0] focus:outline-none focus:border-[#D4AF37]/50 cursor-pointer"
+                        >
+                          <option value="Nano Banana">Nano Banana</option>
+                          <option value="Flux.2">Flux.2</option>
+                          <option value="Flux.1">Flux.1</option>
+                          <option value="ChatGPT">ChatGPT (Dall-E 3)</option>
+                        </select>
                       </div>
                     </div>
 
-                    {/* Radio Group 2: Modelo de Imagem */}
-                    <div className="space-y-1.5 bg-[#111] p-2 rounded border border-zinc-800">
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-400 font-bold block">
-                        2. Modelo de IA para Renderização de Imagem:
-                      </span>
-                      <div className="flex flex-col gap-1 max-h-36 overflow-y-auto pr-1 overscroll-contain">
-                        {enabledImageModels.map((m) => {
-                          let label = "NB2 Lite";
-                          const lower = m.toLowerCase();
-                          if (lower.startsWith("ollama:") || lower.includes("ollama")) {
-                            const raw = m.replace(/^ollama:/i, "").split(":")[0];
-                            const short = raw.split("/").pop() || raw;
-                            label = `🦙 Ollama (${short})`;
-                          } else if (m === "nano_banana") label = "🍌 Nano Banana (NB2 Lite)";
-                          else if (m === "nano_banana_pro") label = "🍌 Nano Banana Pro (High Contrast)";
-                          else if (m === "nano_banana_2") label = "🍌 Nano Banana 2 (Fine Art)";
-                          else if (m === "chatgpt_dalle3") label = `🎨 OpenAI (${openAiDalleModel || "gpt-image-2"})`;
-                          else if (m.startsWith("openai:") || m.startsWith("gpt-image") || m.startsWith("dall-e")) {
-                            label = `🎨 OpenAI (${m.replace("openai:", "")})`;
-                          } else {
-                            label = `♊ Google (${m})`;
-                          }
-
-                          const isChecked = batchSelectedImageModel === m;
-                          const priceInfo = getModelPriceInfo(m);
-
-                          return (
-                            <label key={m} className={`flex items-center gap-2 p-1.5 rounded border text-[9px] font-mono cursor-pointer transition-all ${isChecked ? "bg-[#D4AF37]/15 border-[#D4AF37] text-white font-bold" : "bg-[#181818] border-zinc-800 text-zinc-400 hover:border-zinc-700"}`} title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}`}>
-                              <input
-                                type="radio"
-                                name="batchImageModel"
-                                value={m}
-                                checked={isChecked}
-                                onChange={() => updateBatchImageModel(m)}
-                                className="accent-[#D4AF37]"
-                              />
-                              <span>{label}</span>
-                            </label>
-                          );
-                        })}
+                    {/* General Instructions (merged non-destructively with per-cell instructions) */}
+                    <div className="space-y-1 bg-[#101010] p-2.5 rounded border border-[#2b2b2b]">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[9px] font-mono uppercase tracking-wider text-[#D4AF37]/85 font-bold block">
+                          Instruções Globais para Geração
+                        </label>
+                        <span className="text-[8px] font-mono text-zinc-500">
+                          Somadas às de cada célula
+                        </span>
                       </div>
-                    </div>
-
-                    {/* Feature 2: Target Tool Selection */}
-                    <div className="space-y-1.5 bg-[#111] p-2 rounded border border-zinc-800">
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-400 font-bold block">
-                        3. Ferramenta de Destino (Para onde enviar?):
-                      </span>
-                      <select
-                        value={batchSelectedPromptTargetTool}
-                        onChange={(e) => {
-                          setBatchSelectedPromptTargetTool(e.target.value);
-                          setLocalStorageItemSafely("ethos_batch_target_tool", e.target.value);
-                        }}
-                        className="w-full bg-[#181818] border border-zinc-800 text-zinc-300 text-[10px] font-mono rounded px-2 py-1.5 focus:border-[#D4AF37] focus:outline-none cursor-pointer"
-                      >
-                        <option value="Nano Banana">Nano Banana</option>
-                        <option value="Flux.2">Flux.2</option>
-                        <option value="Flux.1">Flux.1</option>
-                        <option value="ChatGPT">ChatGPT (Dall-E 3)</option>
-                      </select>
-                    </div>
-
-                    {/* Feature 3: General Instructions */}
-                    <div className="space-y-1.5 bg-[#111] p-2 rounded border border-zinc-800">
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-400 font-bold block">
-                        4. Instruções Globais para Geração:
-                      </span>
                       <textarea
                         value={batchGeneralInstructions}
                         onChange={(e) => {
                           setBatchGeneralInstructions(e.target.value);
                           setLocalStorageItemSafely("ethos_batch_instructions", e.target.value);
                         }}
-                        placeholder="Ex: Sem letreiros, estilo realista..."
+                        placeholder="Ex: Sem letreiros, estilo realista... (preserva e combina com as instruções individuais de cada cartela)"
                         rows={2}
-                        className="w-full bg-[#181818] border border-zinc-800 text-zinc-300 text-[10px] font-sans rounded px-2 py-1.5 focus:border-[#D4AF37] focus:outline-none resize-y"
+                        className="w-full bg-[#050505] border border-[#262626] focus:border-[#D4AF37]/45 hover:border-[#3a3a3a] text-stone-200 placeholder-stone-600 text-xs font-sans rounded px-2.5 py-1.5 focus:outline-none resize-y"
                       />
                     </div>
 
-                    {/* Feature 4: Overwrite Options */}
-                    <div className="space-y-1.5 bg-[#111] p-2 rounded border border-zinc-800">
-                      <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-400 font-bold block">
-                        5. Sobrescrever Cenas Cheias (Ignorar Vazio):
+                    {/* Overwrite Options */}
+                    <div className="space-y-1.5 bg-[#101010] p-2.5 rounded border border-[#2b2b2b]">
+                      <span className="text-[9px] font-mono uppercase tracking-wider text-slate-400 block">
+                        Sobrescrever Cenas Cheias (Ignorar Vazio)
                       </span>
-                      <div className="flex items-center gap-4 text-[9px] font-mono text-zinc-300">
+                      <div className="flex items-center gap-4 text-[10px] font-mono text-zinc-300">
                         <label className="flex items-center gap-1.5 cursor-pointer hover:text-white transition-colors">
                           <input
                             type="checkbox"
@@ -5617,7 +6739,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                         handleApplyBatchModelsToAllScenes();
                       }}
                       className="w-full py-2 px-2 bg-gradient-to-r from-amber-500/20 to-[#D4AF37]/20 hover:from-amber-500 hover:to-[#D4AF37] hover:text-black text-[#D4AF37] border border-[#D4AF37]/60 text-[9px] uppercase tracking-wider font-mono font-bold rounded flex items-center justify-center gap-1.5 transition-all cursor-pointer shadow-md"
-                      title="Aplica os modelos de Prompt e Imagem selecionados acima a TODAS as cartelas do projeto (com confirmação)"
+                      title="Aplica o Estilo de Imagem, Modelos, Ferramenta e Instruções Globais a TODAS as cartelas do projeto (preservando as instruções individuais)"
                     >
                       <CheckCircle2 size={12} />
                       <span>Aplicar Padrão a Todas Cartelas</span>
@@ -5743,16 +6865,18 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                         <span className={`text-[9px] uppercase font-bold px-1 rounded ${
                           scene.promptQueueStatus === "generating" ? "bg-blue-500/15 text-blue-400" : "bg-zinc-800 text-zinc-400"
                         }`}>
-                          {scene.promptQueueStatus === "generating" ? "Criando" : "Fila"}
+                          {scene.promptQueueStatus === "generating" ? "Concluindo" : "Fila"}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleCancelPromptQueue(scene.id)}
-                          className="text-rose-400 hover:text-rose-300 hover:underline transition-all uppercase tracking-wider font-bold text-[8px] cursor-pointer font-mono"
-                          title="Remover da fila de prompts"
-                        >
-                          [Cancelar]
-                        </button>
+                        {scene.promptQueueStatus === "queued" && (
+                          <button
+                            type="button"
+                            onClick={() => handleCancelPromptQueue(scene.id)}
+                            className="text-rose-400 hover:text-rose-300 hover:underline transition-all uppercase tracking-wider font-bold text-[8px] cursor-pointer font-mono"
+                            title="Remover esta cena da fila de prompts"
+                          >
+                            [Cancelar]
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -5771,16 +6895,18 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                         <span className={`text-[9px] uppercase font-bold px-1 rounded ${
                           scene.renderStatus === "rendering" ? "bg-amber-500/15 text-amber-400" : "bg-zinc-800 text-zinc-400"
                         }`}>
-                          {scene.renderStatus === "rendering" ? "Gerando" : "Fila"}
+                          {scene.renderStatus === "rendering" ? "Concluindo" : "Fila"}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleCancelRender(scene.id)}
-                          className="text-rose-400 hover:text-rose-300 hover:underline transition-all uppercase tracking-wider font-bold text-[8px] cursor-pointer font-mono"
-                          title="Liberar este quadro e tirá-lo da fila"
-                        >
-                          [Cancelar]
-                        </button>
+                        {scene.renderStatus === "queued" && (
+                          <button
+                            type="button"
+                            onClick={() => handleCancelRender(scene.id)}
+                            className="text-rose-400 hover:text-rose-300 hover:underline transition-all uppercase tracking-wider font-bold text-[8px] cursor-pointer font-mono"
+                            title="Remover esta cena da fila de renderização"
+                          >
+                            [Cancelar]
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -5791,24 +6917,14 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               </span>
             )}
 
-            {scenes.some(s => s.renderStatus === "queued" || s.renderStatus === "rendering" || s.promptQueueStatus === "queued" || s.promptQueueStatus === "generating") && (
+            {scenes.some(s => s.renderStatus === "queued" || s.promptQueueStatus === "queued" || (s.promptQueueStatus === "generating" && s.generateImageAfterPrompt)) && (
               <button
                 type="button"
-                onClick={() => {
-                  scenes.forEach(s => {
-                    if (s.renderStatus === "queued" || s.renderStatus === "rendering") {
-                      handleCancelRender(s.id);
-                    }
-                    if (s.promptQueueStatus === "queued" || s.promptQueueStatus === "generating") {
-                      handleCancelPromptQueue(s.id);
-                    }
-                  });
-                  setShowQueuePanel(false);
-                  setNotification("✓ Toda a fila de geração foi cancelada e limpa.");
-                }}
+                onClick={handleCancelPendingQueue}
                 className="text-[9px] uppercase tracking-wider font-mono font-bold px-3 py-1 bg-rose-950/45 hover:bg-rose-900 border border-rose-900/40 hover:border-rose-700 text-rose-300 rounded cursor-pointer transition-all"
+                title="Cancela apenas os itens aguardando na fila e permite concluir a operação já iniciada"
               >
-                Parar Toda a Fila
+                Cancelar Fila
               </button>
             )}
           </div>
@@ -6621,7 +7737,9 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                               type="button"
                               onClick={() => {
                                 try {
-                                  localStorage.setItem("ethos_storyboard_artistic_styles", JSON.stringify(artisticStyles));
+                                  const serialized = JSON.stringify(artisticStyles);
+                                  localStorage.setItem("ethos_artistic_styles", serialized);
+                                  localStorage.setItem("ethos_storyboard_artistic_styles", serialized);
                                 } catch (e) {}
                                 setNotification("✓ Estilos Artísticos salvos com sucesso!");
                               }}
@@ -7362,6 +8480,13 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       audioNarrationUrl={audioNarrationUrl}
                       artisticStyles={artisticStyles}
                       fps={24}
+                      isMarkerGenerating={Boolean(markerGeneratingScenes[scene.id])}
+                      markerError={markerErrors[scene.id]}
+                      onUpdateMarkerDraft={handleUpdateMarkerDraft}
+                      onRunVisualMarker={handleRunVisualMarkerGeneration}
+                      onApplyMarkerCandidate={handleApplyMarkerCandidate}
+                      onContinueEditingMarkerCandidate={handleContinueEditingMarkerCandidate}
+                      onDismissStudioDraft={handleDismissStudioDraft}
                     />
                   </div>
                 ))}
@@ -7486,6 +8611,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               setSessionImageArchive([]);
               setScriptText(newProjectScript);
               setSelectedStyle(newProjectStyle);
+              setStylePreference(newProjectStyle);
               setScriptReferenceImage(newProjectStyleRefImage);
               setDiaryDate(newProjectDate);
               setSaveVersion(1);
@@ -7514,6 +8640,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                 localStorage.setItem("ethos_storyboard_image_archive", "[]");
                 localStorage.setItem("ethos_storyboard_script_text", newProjectScript);
                 localStorage.setItem("ethos_storyboard_selected_style", newProjectStyle);
+                localStorage.setItem("ethos_storyboard_style", newProjectStyle);
                 localStorage.setItem("ethos_storyboard_project_name", initialProjectName);
                 localStorage.setItem("ethos_storyboard_diary_date", newProjectDate);
                 localStorage.setItem("ethos_storyboard_save_version", "1");
@@ -7698,13 +8825,17 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                   Direção de Arte / Estilo Visual
                 </label>
                 <select
+                  aria-label="Estilo Visual do Novo Projeto"
                   value={newProjectStyle}
                   onChange={(e) => setNewProjectStyle(e.target.value as StylePreference)}
                   className="w-full bg-[#0a0a0a] border border-[#333] rounded px-3 py-2 text-xs font-mono text-white focus:border-[#D4AF37] focus:outline-none transition-all cursor-pointer"
                 >
                   <option value="auto">Auto (Direção de Arte Inteligente baseada no texto)</option>
-                  <option value="caravaggio">Medieval Caravaggio (Barroco Claro-Escuro)</option>
-                  <option value="urban_realism">Cotidiano Brasileiro (Realismo de Rua)</option>
+                  {(artisticStyles && artisticStyles.length > 0 ? artisticStyles : DEFAULT_ARTISTIC_STYLES).map((style) => (
+                    <option key={style.id} value={style.id}>
+                      {style.name}
+                    </option>
+                  ))}
                 </select>
               </div>
 

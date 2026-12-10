@@ -107,8 +107,150 @@ export interface TimedWord {
   end: number;
 }
 
+function normalizeWordToken(raw: string): string {
+  return (raw || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function tokensSimilar(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const minLen = Math.min(a.length, b.length);
+  const lenDiff = Math.abs(a.length - b.length);
+  if (minLen < 3 || lenDiff > 1) return false;
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+    } else {
+      edits++;
+      if (edits > 1) return false;
+      if (a.length > b.length) i++;
+      else if (b.length > a.length) j++;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+
+interface AlignmentWalk {
+  matchedCount: number;
+  checkedCount: number;
+  matchRatio: number;
+  endIdx: number;
+  firstWordAnchored: boolean;
+  secondWordAnchored: boolean;
+}
+
 /**
- * Align word-level timestamps to an existing array of scenes without modifying scene text or scene count
+ * Walks sceneWords against wordTokens starting at startPos using a small local lookahead
+ * so minor Whisper typos ("reis" vs "eis"), accent differences, and hyphen splits stay anchored locally.
+ */
+function walkSceneFromPosition(
+  wordTokens: string[],
+  startPos: number,
+  sceneWords: string[],
+  maxSceneWordsToCheck: number
+): AlignmentWalk {
+  const limit = Math.min(sceneWords.length, maxSceneWordsToCheck);
+  let si = 0;
+  let wi = startPos;
+  let matched = 0;
+  let lastMatchedWi = startPos;
+  let firstWordAnchored = false;
+  let secondWordAnchored = false;
+
+  const maxWi = Math.min(wordTokens.length, startPos + Math.max(limit + 8, Math.ceil(limit * 1.35)));
+
+  while (si < limit && wi < maxWi) {
+    const sw = sceneWords[si];
+    const wt = wordTokens[wi];
+
+    if (tokensSimilar(sw, wt)) {
+      if (si === 0 && wi === startPos) firstWordAnchored = true;
+      if (si === 1 && wi <= startPos + 1) secondWordAnchored = true;
+      matched++;
+      lastMatchedWi = wi;
+      si++;
+      wi++;
+      continue;
+    }
+
+    // Whisper split a hyphenated word into 2 tokens (e.g., "denunciala" vs ["denuncia", "la"])
+    if (wi + 1 < maxWi && tokensSimilar(sw, wt + wordTokens[wi + 1])) {
+      if (si === 0 && wi === startPos) firstWordAnchored = true;
+      matched++;
+      lastMatchedWi = wi + 1;
+      si++;
+      wi += 2;
+      continue;
+    }
+
+    // Scene split 2 tokens that Whisper merged into 1
+    if (si + 1 < limit && tokensSimilar(sw + sceneWords[si + 1], wt)) {
+      if (si === 0 && wi === startPos) firstWordAnchored = true;
+      matched += 2;
+      lastMatchedWi = wi;
+      si += 2;
+      wi++;
+      continue;
+    }
+
+    // Look ahead up to 3 tokens in wordTokens (extra/split Whisper word)
+    let recovered = false;
+    for (let dw = 1; dw <= 3 && wi + dw < maxWi; dw++) {
+      if (tokensSimilar(sw, wordTokens[wi + dw])) {
+        matched++;
+        lastMatchedWi = wi + dw;
+        si++;
+        wi = wi + dw + 1;
+        recovered = true;
+        break;
+      }
+    }
+    if (recovered) continue;
+
+    // Look ahead up to 2 tokens in sceneWords (dropped/garbled word)
+    for (let ds = 1; ds <= 2 && si + ds < limit; ds++) {
+      if (tokensSimilar(sceneWords[si + ds], wt)) {
+        if (si === 0 && ds === 1 && wi === startPos) secondWordAnchored = true;
+        matched++;
+        lastMatchedWi = wi;
+        si = si + ds + 1;
+        wi++;
+        recovered = true;
+        break;
+      }
+    }
+    if (recovered) continue;
+
+    si++;
+    wi++;
+  }
+
+  return {
+    matchedCount: matched,
+    checkedCount: limit,
+    matchRatio: limit > 0 ? matched / limit : 0,
+    endIdx: Math.min(wordTokens.length - 1, Math.max(startPos, lastMatchedWi)),
+    firstWordAnchored,
+    secondWordAnchored
+  };
+}
+
+/**
+ * Align word-level timestamps to an existing array of scenes without modifying scene text or scene count.
+ * Uses locality-first fuzzy sequence matching with remaining-word budget constraints so repeated passages
+ * (e.g., a biblical reading read twice) stay anchored to the right occurrence even with minor Whisper typos.
  */
 export function alignAudioToExistingScenes(scenes: Scene[], timedWords: TimedWord[]): Scene[] {
   if (!scenes || !Array.isArray(scenes) || scenes.length === 0) return scenes || [];
@@ -128,7 +270,70 @@ export function alignAudioToExistingScenes(scenes: Scene[], timedWords: TimedWor
     });
   }
 
-  const wordTokens = timedWords.map(tw => (tw && tw.word ? tw.word : "").toLowerCase().replace(/[^a-z0-9à-ú]/gi, ""));
+  const wordTokens = timedWords.map(tw => normalizeWordToken(tw && tw.word ? tw.word : ""));
+  const sceneWordLists = scenes.map(scene =>
+    (scene.text || "")
+      .split(/\s+/)
+      .map(normalizeWordToken)
+      .filter(Boolean)
+  );
+
+  // Suffix sum of remaining scene words prevents a single mismatch from jumping past the entire middle of the audio
+  const remainingWordsAfter: number[] = new Array(scenes.length).fill(0);
+  for (let i = scenes.length - 2; i >= 0; i--) {
+    remainingWordsAfter[i] = remainingWordsAfter[i + 1] + sceneWordLists[i + 1].length;
+  }
+
+  const findBestCandidate = (
+    sceneWords: string[],
+    rangeStart: number,
+    rangeEnd: number,
+    baselineIdx: number,
+    minRatio: number,
+    distWeight: number
+  ): { pos: number; score: number; walk: AlignmentWalk } | null => {
+    if (rangeStart > rangeEnd || rangeStart >= wordTokens.length) return null;
+    const boundedEnd = Math.min(wordTokens.length - 1, rangeEnd);
+    const checkLen = Math.min(sceneWords.length, 28);
+    const anchorCount = Math.min(4, sceneWords.length);
+    const minMatched = sceneWords.length >= 4 ? Math.min(3, sceneWords.length) : Math.ceil(sceneWords.length * minRatio);
+
+    let best: { pos: number; score: number; walk: AlignmentWalk } | null = null;
+
+    for (let pos = rangeStart; pos <= boundedEnd; pos++) {
+      // Fast filter: always test immediate continuation or positions matching one of the opening words
+      if (pos !== rangeStart) {
+        const wt = wordTokens[pos];
+        let hitsAnchor = false;
+        for (let a = 0; a < anchorCount; a++) {
+          if (tokensSimilar(sceneWords[a], wt)) {
+            hitsAnchor = true;
+            break;
+          }
+          if (pos + 1 <= boundedEnd && tokensSimilar(sceneWords[a], wt + wordTokens[pos + 1])) {
+            hitsAnchor = true;
+            break;
+          }
+        }
+        if (!hitsAnchor) continue;
+      }
+
+      const walk = walkSceneFromPosition(wordTokens, pos, sceneWords, checkLen);
+      if (walk.matchRatio < minRatio || walk.matchedCount < minMatched) continue;
+
+      const gap = Math.max(0, pos - baselineIdx);
+      const anchorBonus = (walk.firstWordAnchored ? 0.18 : 0) + (walk.secondWordAnchored ? 0.06 : 0);
+      const distPenalty = Math.min(0.4, gap * distWeight);
+      const score = walk.matchRatio + anchorBonus - distPenalty;
+
+      if (!best || score > best.score) {
+        best = { pos, score, walk };
+      }
+    }
+
+    return best;
+  };
+
   let lastMatchedIdx = 0;
 
   const mappedScenes = scenes.map((scene, sceneIdx) => {
@@ -151,8 +356,7 @@ export function alignAudioToExistingScenes(scenes: Scene[], timedWords: TimedWor
       };
     }
 
-    const cleanSceneText = (scene.text || "").toLowerCase().replace(/[^a-z0-9à-ú\s]/gi, "");
-    const sceneWords = cleanSceneText.split(/\s+/).filter(Boolean);
+    const sceneWords = sceneWordLists[sceneIdx];
 
     if (sceneWords.length === 0) {
       const prevEnd = sceneIdx > 0 && scenes[sceneIdx - 1]?.endTime ? scenes[sceneIdx - 1].endTime! : 0;
@@ -164,54 +368,83 @@ export function alignAudioToExistingScenes(scenes: Scene[], timedWords: TimedWor
       };
     }
 
-    // N-Gram phrase matching for start of scene (8-word, 6-word, 4-word, 2-word, 1-word fallbacks)
-    let startIdx = -1;
-    const phraseLengths = [8, 6, 4, 2, 1];
+    // Tier 1: Locality-first window around lastMatchedIdx (handles repeated readings & omitted intros/headers)
+    const localWindow = sceneIdx === 0
+      ? Math.max(220, sceneWords.length * 5)
+      : Math.max(100, sceneWords.length * 4);
+    const tier1End = Math.min(wordTokens.length - 1, lastMatchedIdx + localWindow);
 
-    for (const pLen of phraseLengths) {
-      if (startIdx !== -1) break;
-      const phraseLen = Math.min(pLen, sceneWords.length);
-      const startPhrase = sceneWords.slice(0, phraseLen).join(" ");
-      for (let i = lastMatchedIdx; i <= wordTokens.length - phraseLen; i++) {
-        if (wordTokens.slice(i, i + phraseLen).join(" ") === startPhrase) {
-          startIdx = i;
+    // Remaining-word budget prevents jumping past the entire middle of the script into a duplicate ending passage
+    const budgetCap = wordTokens.length - Math.floor(remainingWordsAfter[sceneIdx] * 0.65) - Math.min(sceneWords.length, 5);
+    const tier2End = Math.min(wordTokens.length - 1, Math.max(tier1End, budgetCap));
+
+    const tier1MinRatio = sceneWords.length <= 2 ? 0.99 : 0.55;
+    let chosen = findBestCandidate(sceneWords, lastMatchedIdx, tier1End, lastMatchedIdx, tier1MinRatio, 0.0015);
+
+    // Tier 2: Extended forward search (only if no solid local match exists, bounded by remaining-word budget)
+    if (!chosen && tier2End > tier1End && sceneWords.length >= 3) {
+      chosen = findBestCandidate(sceneWords, tier1End + 1, tier2End, lastMatchedIdx, 0.72, 0.0005);
+    }
+
+    let startIdx: number;
+    let endIdx: number;
+
+    if (chosen) {
+      startIdx = chosen.pos;
+      const fullWalk = walkSceneFromPosition(wordTokens, startIdx, sceneWords, sceneWords.length);
+      const maxAllowedEndIdx = Math.min(
+        wordTokens.length - 1,
+        startIdx + Math.max(sceneWords.length + 4, Math.ceil(sceneWords.length * 1.3))
+      );
+      endIdx = Math.min(maxAllowedEndIdx, Math.max(startIdx, fullWalk.endIdx));
+
+      // Refine endIdx using the scene's final words (local ±4 first, then bounded forward if a middle clause was elided)
+      const tailLen = Math.min(5, sceneWords.length);
+      const tailWords = sceneWords.slice(-tailLen);
+      const matchTailAt = (pos: number, len: number, words: string[]): boolean => {
+        if (pos < startIdx || pos + len > wordTokens.length) return false;
+        for (let k = 0; k < len; k++) {
+          if (!tokensSimilar(wordTokens[pos + k], words[k])) return false;
+        }
+        return true;
+      };
+
+      let tailMatched = false;
+      const localTailLen = Math.min(4, sceneWords.length);
+      const localTailWords = sceneWords.slice(-localTailLen);
+      const searchEndMin = Math.max(startIdx, endIdx - 4);
+      const searchEndMax = Math.min(maxAllowedEndIdx, endIdx + 4);
+      for (let i = searchEndMin; i <= searchEndMax - localTailLen + 1; i++) {
+        if (matchTailAt(i, localTailLen, localTailWords)) {
+          endIdx = i + localTailLen - 1;
+          tailMatched = true;
           break;
         }
       }
-    }
 
-    if (startIdx === -1 || startIdx < 0 || startIdx >= wordTokens.length) {
-      startIdx = Math.min(Math.max(0, lastMatchedIdx), Math.max(0, wordTokens.length - 1));
-    }
-
-    // Find endIdx using multi-word end phrase (8-word, 6-word, 4-word, 2-word, 1-word fallbacks)
-    let endIdx = -1;
-    const maxAllowedEndIdx = Math.min(wordTokens.length - 1, startIdx + sceneWords.length + 3);
-
-    for (const pLen of phraseLengths) {
-      if (endIdx !== -1) break;
-      const endPhraseLen = Math.min(pLen, sceneWords.length);
-      const endPhrase = sceneWords.slice(-endPhraseLen).join(" ");
-      const expectedEndOffset = startIdx + sceneWords.length - 1;
-      const searchRangeStart = Math.max(startIdx, expectedEndOffset - 4);
-      const searchRangeEnd = Math.min(maxAllowedEndIdx, expectedEndOffset + 4);
-
-      if (searchRangeEnd >= searchRangeStart) {
-        for (let i = searchRangeStart; i <= searchRangeEnd; i++) {
-          if (wordTokens.slice(i, i + endPhraseLen).join(" ") === endPhrase) {
-            endIdx = i + endPhraseLen - 1;
+      if (!tailMatched && tailLen >= 3) {
+        const elidedCap = Math.min(
+          wordTokens.length - 1,
+          startIdx + Math.max(sceneWords.length + 40, Math.ceil(sceneWords.length * 1.65))
+        );
+        const budgetEndCap = remainingWordsAfter[sceneIdx] > 0
+          ? Math.min(wordTokens.length - 1, Math.max(maxAllowedEndIdx, wordTokens.length - Math.floor(remainingWordsAfter[sceneIdx] * 0.65) - 1))
+          : elidedCap;
+        const extendedEndMax = Math.min(elidedCap, budgetEndCap);
+        for (let i = Math.max(startIdx, endIdx - 4); i <= extendedEndMax - tailLen + 1; i++) {
+          if (matchTailAt(i, tailLen, tailWords)) {
+            endIdx = i + tailLen - 1;
             break;
           }
         }
       }
-    }
 
-    // Strict clamping: endIdx can NEVER exceed maxAllowedEndIdx (prevents bleeding into future scenes!)
-    if (endIdx === -1 || endIdx < startIdx || endIdx > maxAllowedEndIdx) {
-      endIdx = Math.min(startIdx + sceneWords.length - 1, maxAllowedEndIdx);
+      lastMatchedIdx = Math.min(endIdx + 1, Math.max(0, wordTokens.length - 1));
+    } else {
+      // Tier 3 fallback: anchor locally without jumping forward or consuming the next scene's words
+      startIdx = Math.min(Math.max(0, lastMatchedIdx), Math.max(0, wordTokens.length - 1));
+      endIdx = startIdx;
     }
-
-    lastMatchedIdx = Math.min(endIdx + 1, Math.max(0, wordTokens.length - 1));
 
     const sceneStartWord = timedWords[startIdx];
     const sceneEndWord = timedWords[endIdx] || sceneStartWord;

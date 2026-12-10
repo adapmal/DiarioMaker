@@ -1,6 +1,47 @@
 import { getCachedImage } from "./cacheStore";
 
 /**
+ * Returns a canonical cache/lookup key for any image reference (asset, file, idb, base64 data URL).
+ */
+export function getCanonicalImageKey(item: { url?: string; sceneId?: string; letter?: string } | string | undefined): string {
+  if (!item) return "";
+  if (typeof item === "object") {
+    if (item.sceneId && item.letter) {
+      return `scene:${item.sceneId}_${item.letter}`;
+    }
+    return getCanonicalImageKey(item.url);
+  }
+  const urlStr = item;
+  if (urlStr.includes("/imagens/")) {
+    const filename = urlStr.split("/imagens/").pop()?.split("?")[0];
+    if (filename) return `file:${filename}`;
+  }
+  if (urlStr.includes("/assets/")) {
+    const filename = urlStr.split("/assets/").pop()?.split("?")[0];
+    if (filename) return `file:${filename}`;
+  }
+  if (urlStr.startsWith("idb://")) {
+    return `idb:${urlStr.replace("idb://", "")}`;
+  }
+  if (urlStr.startsWith("data:")) {
+    const payload = urlStr.split(",")[1] || urlStr;
+    return `b64:${payload.length}_${payload.slice(0, 32)}_${payload.slice(-32)}`;
+  }
+  return urlStr;
+}
+
+/**
+ * Robustly checks if two image URLs refer to the same visual asset.
+ */
+export function isSameImage(url1: string | undefined, url2: string | undefined): boolean {
+  if (!url1 || !url2) return false;
+  if (url1 === url2) return true;
+  const k1 = getCanonicalImageKey(url1);
+  const k2 = getCanonicalImageKey(url2);
+  return k1 !== "" && k1 === k2;
+}
+
+/**
  * Converts any image URL (idb://, data:image/svg+xml, data:image/png, http://, etc.)
  * into a clean, proper Blob and extension (e.g. png/jpg) for download or ZIP archiving.
  * 

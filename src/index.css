@@ -25,3 +25,32 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
 }
+
+/* Larger Studio controls; image markers retain their coordinate-based geometry. */
+.studio-workspace button:not([data-marker-stage] button) {
+  min-width: 32px;
+  min-height: 32px;
+  font-size: 12px;
+}
+
+.studio-workspace button:not([data-marker-stage] button) > svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Overlay actions still fit inside the compact reference thumbnails without overlapping. */
+.studio-workspace button.absolute:not([data-marker-stage] button) {
+  min-width: 20px;
+  min-height: 20px;
+  font-size: 11px;
+}
+
+.studio-workspace button.absolute:not([data-marker-stage] button) > svg {
+  width: 11px;
+  height: 11px;
+}
+
+.studio-workspace select {
+  min-height: 32px;
+  font-size: 12px;
+}

@@ -1,6 +1,36 @@
 import type { GoogleGenAI, Part } from "@google/genai";
 
+export type ReferenceImageRole = "base" | "annotation_map" | "general_reference" | "annotation_reference";
+
 export interface InlineImage { data: string; mimeType: string }
+export interface InlineReference extends InlineImage {
+  label?: string;
+  role?: ReferenceImageRole;
+  markerNumber?: number;
+}
+
+function formatReferenceRoleTag(ref: InlineReference): string {
+  switch (ref.role) {
+    case "base":
+      return "BASE IMAGE";
+    case "annotation_map":
+      return "ANNOTATION MAP";
+    case "general_reference":
+      return "GENERAL REFERENCE";
+    case "annotation_reference":
+      return ref.markerNumber ? `REFERENCE FOR MARKER #${ref.markerNumber}` : "MARKER REFERENCE";
+    default:
+      return "";
+  }
+}
+
+function buildReferenceFilename(ref: InlineReference, idx: number, ext: string): string {
+  if (ref.role === "base") return `base.${ext}`;
+  if (ref.role === "annotation_map") return `annotation-map.${ext}`;
+  if (ref.role === "general_reference") return `general-ref-${idx + 1}.${ext}`;
+  if (ref.role === "annotation_reference") return `marker-${ref.markerNumber || idx + 1}-ref.${ext}`;
+  return `reference-${idx + 1}.${ext}`;
+}
 
 export class ImageRequestError extends Error {
   constructor(message: string, public status = 400) { super(message); }
@@ -38,9 +68,17 @@ export function openAiImageSize(model: string): string {
   return "1536x1024";
 }
 
-export async function generateGoogleImage(ai: Pick<GoogleGenAI, "models">, model: string, prompt: string, reference: InlineImage | null) {
+export async function generateGoogleImage(
+  ai: Pick<GoogleGenAI, "models">,
+  model: string,
+  prompt: string,
+  reference: InlineImage | InlineReference[] | null
+) {
+  const isMultiRef = Array.isArray(reference);
+  const refs: InlineReference[] = isMultiRef ? reference : (reference ? [reference] : []);
+
   if (model.startsWith("imagen-")) {
-    if (reference) throw new ImageRequestError("Esta geração Imagen aceita somente texto. Para usar a referência, selecione um modelo Gemini de imagem.");
+    if (refs.length > 0) throw new ImageRequestError("Esta geração Imagen aceita somente texto. Para usar a referência, selecione um modelo Gemini de imagem.");
     const result = await ai.models.generateImages({
       model, prompt,
       config: { numberOfImages: 1, outputMimeType: "image/jpeg", aspectRatio: "16:9" },
@@ -49,8 +87,26 @@ export async function generateGoogleImage(ai: Pick<GoogleGenAI, "models">, model
     if (!image?.imageBytes) throw new Error(`O modelo ${model} não retornou imagem. Verifique a resposta do provedor e o prompt.`);
     return `data:${image.mimeType || "image/jpeg"};base64,${image.imageBytes}`;
   }
-  const parts: Part[] = [{ text: prompt }];
-  if (reference) parts.push({ inlineData: reference });
+
+  let parts: Part[];
+  if (isMultiRef && refs.length > 0) {
+    parts = [];
+    refs.forEach((ref, idx) => {
+      const roleTag = formatReferenceRoleTag(ref);
+      if (ref.label || roleTag) {
+        const header = roleTag
+          ? `IMAGE ${idx + 1} [${roleTag}]${ref.label ? `: ${ref.label}` : ""}`
+          : `IMAGE ${idx + 1}: ${ref.label}`;
+        parts.push({ text: header });
+      }
+      parts.push({ inlineData: { mimeType: ref.mimeType, data: ref.data } });
+    });
+    parts.push({ text: prompt });
+  } else {
+    parts = [{ text: prompt }];
+    if (refs[0]) parts.push({ inlineData: { mimeType: refs[0].mimeType, data: refs[0].data } });
+  }
+
   const result = await ai.models.generateContent({
     model,
     contents: [{ role: "user", parts }],
@@ -63,27 +119,55 @@ export async function generateGoogleImage(ai: Pick<GoogleGenAI, "models">, model
   return `data:${image.mimeType};base64,${image.data}`;
 }
 
-export async function generateOpenAiImage(apiKey: string, model: string, prompt: string, reference: InlineImage | null, request: typeof fetch = fetch) {
-  if (reference && model.startsWith("dall-e-")) {
+export async function generateOpenAiImage(
+  apiKey: string,
+  model: string,
+  prompt: string,
+  reference: InlineImage | InlineReference[] | null,
+  request: typeof fetch = fetch
+) {
+  const isMultiRef = Array.isArray(reference);
+  const refs: InlineReference[] = isMultiRef ? reference : (reference ? [reference] : []);
+
+  if (refs.length > 0 && model.startsWith("dall-e-")) {
     throw new ImageRequestError("Para usar uma imagem de referência neste fluxo, selecione um modelo GPT Image.");
   }
   const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
   let body: string | FormData;
   const size = openAiImageSize(model);
-  if (reference) {
+  if (refs.length > 0) {
     const form = new FormData();
     form.set("model", model);
-    form.set("prompt", prompt);
+    const labelPrefix =
+      isMultiRef && refs.some((r) => r.label || r.role)
+        ? refs
+            .map((r, idx) => {
+              const roleTag = formatReferenceRoleTag(r);
+              return roleTag
+                ? `Image ${idx + 1} [${roleTag}]: ${r.label || roleTag}`
+                : `Image ${idx + 1}: ${r.label || "Reference image"}`;
+            })
+            .join("\n") + "\n\n"
+        : "";
+    form.set("prompt", `${labelPrefix}${prompt}`);
     form.set("size", size);
     form.set("n", "1");
-    const ext = reference.mimeType === "image/jpeg" ? "jpg" : reference.mimeType.split("/")[1];
-    form.set("image", new Blob([new Uint8Array(Buffer.from(reference.data, "base64"))], { type: reference.mimeType }), `reference.${ext}`);
+    if (refs.length === 1) {
+      const ref = refs[0];
+      const ext = ref.mimeType === "image/jpeg" ? "jpg" : ref.mimeType.split("/")[1];
+      form.set("image", new Blob([new Uint8Array(Buffer.from(ref.data, "base64"))], { type: ref.mimeType }), buildReferenceFilename(ref, 0, ext));
+    } else {
+      refs.forEach((ref, idx) => {
+        const ext = ref.mimeType === "image/jpeg" ? "jpg" : ref.mimeType.split("/")[1];
+        form.append("image[]", new Blob([new Uint8Array(Buffer.from(ref.data, "base64"))], { type: ref.mimeType }), buildReferenceFilename(ref, idx, ext));
+      });
+    }
     body = form;
   } else {
     headers["Content-Type"] = "application/json";
     body = JSON.stringify({ model, prompt, n: 1, size });
   }
-  const response = await request(`https://api.openai.com/v1/images/${reference ? "edits" : "generations"}`, {
+  const response = await request(`https://api.openai.com/v1/images/${refs.length > 0 ? "edits" : "generations"}`, {
     method: "POST", headers, body, signal: AbortSignal.timeout(180000),
   });
   if (!response.ok) {

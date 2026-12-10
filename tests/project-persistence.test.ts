@@ -5,8 +5,10 @@ import path from "node:path";
 import os from "node:os";
 import express from "express";
 import { ProjectRepository } from "../server/projectRepository";
+import { safeRename } from "../server/imageStore";
 import { projectRoutes } from "../server/projectRoutes";
 import { app as productionApp } from "../server";
+import { documentRequest, snapshotContentSignature } from "../src/lib/useProjectPersistence";
 
 test("production Express app mounts document and image routes", () => {
   const paths: string[] = [];
@@ -17,6 +19,7 @@ test("production Express app mounts document and image routes", () => {
   visit(productionApp._router.stack);
   assert.ok(paths.includes("/api/project-documents/create"));
   assert.ok(paths.includes("/api/storyboard/projects/save-image"));
+  assert.ok(paths.includes("/api/health"));
 });
 
 async function fixture(t: any) {
@@ -162,4 +165,201 @@ test("project creation with custom targetDirectory places project in chosen dire
   assert.equal(path.resolve(data.location.root), path.resolve(customTarget));
   assert.ok(await fs.stat(path.join(customTarget, data.location.fileName)));
   assert.ok(await fs.stat(path.join(customTarget, "midias", "imagens")));
+});
+
+test("opening a backup file inside backups/ re-anchors to project root and resolves media without 404", async t => {
+  const { repository } = await fixture(t);
+  const created = await repository.create(state());
+  // Save revision 2 which creates backup r1 in backups/<id>/r1.dmproj
+  const saved = await repository.save(created.location.id, state(), created.location.revision, "op1");
+  const backupFile = path.join(created.location.root, "backups", created.location.id, "r1.dmproj");
+  assert.ok(await fs.stat(backupFile));
+
+  // Open the backup file directly
+  const opened = await repository.open(backupFile);
+  assert.equal(opened.warning, undefined);
+  assert.equal(path.resolve(opened.location.root), path.resolve(created.location.root));
+  
+  // Media asset resolves from project root successfully
+  const assetKey = Object.keys((await repository.load(opened.location.id)).data.scenes[0]).length;
+  const key = opened.data.scenes[0].generatedImageUrl.split("/").pop();
+  const assetItem = await repository.asset(opened.location.id, key);
+  assert.ok(assetItem.file.startsWith(created.location.root));
+  assert.equal(await fs.readFile(assetItem.file, "utf8"), "test image");
+});
+
+test("asset serving uses immutable cache headers, resolves direct hash fallback, and safeRename survives transient EPERM locks", async t => {
+  const { directory, repository } = await fixture(t);
+  const app = express(); app.use(express.json()); app.use(projectRoutes(repository));
+  const server = app.listen(0, "127.0.0.1"); await new Promise<void>(resolve => server.once("listening", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${(server.address() as any).port}`;
+
+  const created = await (await fetch(`${base}/api/project-documents/create`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ state: state() })
+  })).json();
+
+  // 1. Asset endpoint serves immutable cache header
+  const assetUrl = created.data.scenes[0].generatedImageUrl;
+  const assetRes = await fetch(base + assetUrl);
+  assert.equal(assetRes.status, 200);
+  assert.match(assetRes.headers.get("cache-control") || "", /immutable/);
+  assert.equal(await assetRes.text(), "test image");
+
+  // 2. Direct hash fallback resolves an image saved via save-image even before .dmproj commits
+  const extraImage = "data:image/png;base64," + Buffer.from("brand new image").toString("base64");
+  const saveImgRes = await (await fetch(`${base}/api/storyboard/projects/save-image`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ folder: created.location.id, imageUrl: extraImage })
+  })).json();
+  assert.equal(saveImgRes.success, true);
+  const savedHash = decodeURIComponent(saveImgRes.url).match(/imagem_([a-f0-9]{64}\.png)/)?.[1];
+  assert.ok(savedHash, "save-image must produce hash filename");
+  const fallbackRes = await fetch(`${base}/api/project-documents/${created.location.id}/assets/${savedHash}`);
+  assert.equal(fallbackRes.status, 200);
+  assert.equal(await fallbackRes.text(), "brand new image");
+
+  // 3. safeRename retries transient EPERM (Google Drive / Windows Defender lock) and succeeds
+  const tmpFile = path.join(directory, "lock-src.tmp");
+  const dstFile = path.join(directory, "lock-dst.json");
+  await fs.writeFile(tmpFile, "{\"ok\":true}", "utf8");
+  const origRename = fs.rename;
+  let renameAttempts = 0;
+  fs.rename = (async (a: any, b: any) => {
+    renameAttempts++;
+    if (renameAttempts <= 2) {
+      const err: any = new Error("EPERM: operation not permitted, rename");
+      err.code = "EPERM";
+      throw err;
+    }
+    return origRename(a, b);
+  }) as typeof fs.rename;
+  try {
+    await safeRename(tmpFile, dstFile);
+  } finally {
+    fs.rename = origRename;
+  }
+  assert.equal(renameAttempts, 3);
+  assert.equal(await fs.readFile(dstFile, "utf8"), "{\"ok\":true}");
+
+  // 4. documentRequest automatically retries transient Failed to fetch and recovers
+  const origFetch = globalThis.fetch;
+  let fetchAttempts = 0;
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    fetchAttempts++;
+    if (fetchAttempts === 1) throw new TypeError("Failed to fetch");
+    return origFetch(...args);
+  }) as typeof fetch;
+  try {
+    const recovered = await documentRequest(`${base}/api/project-documents/${created.location.id}`, undefined, [10, 20]);
+    assert.equal(recovered.location.id, created.location.id);
+    assert.equal(fetchAttempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. snapshotContentSignature normalizes equivalent asset URLs so reloads never trigger false draft popups
+  const hashPng = "a".repeat(64) + ".png";
+  const sigDisk = snapshotContentSignature({
+    projectName: "DEMB_261218_V01",
+    scenes: [{ id: "s1", text: "Olá", generatedImageUrl: `asset://${hashPng}`, imageVersions: [{ letter: "A", url: `asset://${hashPng}` }] }],
+  });
+  const sigLoaded = snapshotContentSignature({
+    projectName: "DEMB_261218_V01",
+    scenes: [{ id: "s1", text: "Olá", generatedImageUrl: `/api/project-documents/123/assets/${hashPng}?retry=999`, imageVersions: [{ letter: "A", url: `/api/project-documents/123/files?path=midias%2Fimagens%2Fimagem_${hashPng}` }] }],
+  });
+  assert.equal(sigDisk, sigLoaded, "equivalent asset URLs must produce identical content signatures");
+});
+
+test("visualMarkerDraft (base, annotations + per-marker refs, generalPrompt, generalReferences, preserveRest, candidate, and history) persists and rehydrates without 404", async t => {
+  const { repository } = await fixture(t);
+  const candidateImg = "data:image/png;base64," + Buffer.from("candidate edited image").toString("base64");
+  const generalRefImg = "data:image/png;base64," + Buffer.from("general visual reference").toString("base64");
+  const markerRefImg = "data:image/png;base64," + Buffer.from("marker #1 exclusive reference").toString("base64");
+  const baseState: any = state();
+  baseState.scenes[0].visualMarkerDraft = {
+    baseImage: { url: baseState.scenes[0].generatedImageUrl, naturalWidth: 1536, naturalHeight: 864 },
+    annotations: [
+      {
+        id: "pt1",
+        kind: "point",
+        x: 0.42,
+        y: 0.31,
+        intent: "change",
+        text: "Alterar expressão",
+        referenceImage: { id: "mr1", url: markerRefImg, name: "face.png" },
+      },
+      { id: "ar2", kind: "area", x: 0.2, y: 0.2, width: 0.3, height: 0.3, intent: "preserve", text: "Proteger rosto" },
+    ],
+    preserveRest: false,
+    generalPrompt: "Mudar iluminação para pôr do sol",
+    generalReferences: [{ id: "gr1", url: generalRefImg, name: "sunset.png" }],
+    candidate: {
+      id: "cand-1",
+      url: candidateImg,
+      model: "nano_banana",
+      promptUsed: "Edite a IMAGEM ORIGINAL...",
+      preserveRest: false,
+      generalPrompt: "Mudar iluminação para pôr do sol",
+      timestamp: "12:00",
+    },
+    unappliedAttempts: [
+      {
+        id: "cand-1",
+        imageUrl: candidateImg,
+        baseImageUrl: baseState.scenes[0].generatedImageUrl,
+        model: "nano_banana",
+        timestamp: "12:00",
+        preserveRestUsed: false,
+        generalPromptUsed: "Mudar iluminação para pôr do sol",
+        generalReferencesUsed: [{ id: "gr1", url: generalRefImg, name: "sunset.png" }],
+      },
+    ],
+    updatedAt: "2026-12-09T12:00:00.000Z",
+  };
+  baseState.scenes[0].chatHistory = [
+    {
+      id: "msg-1",
+      role: "assistant",
+      text: "Candidato gerado",
+      imageUrl: candidateImg,
+      baseImageUrl: baseState.scenes[0].generatedImageUrl,
+      preserveRestUsed: false,
+      generalPromptUsed: "Mudar iluminação para pôr do sol",
+      generalReferencesUsed: [{ id: "gr1", url: generalRefImg, name: "sunset.png" }],
+      annotationsUsed: baseState.scenes[0].visualMarkerDraft.annotations,
+      timestamp: "12:00",
+    },
+  ];
+
+  const created = await repository.create(baseState);
+  const reloaded = await repository.load(created.location.id);
+  const draft = reloaded.data.scenes[0].visualMarkerDraft;
+  const hist = reloaded.data.scenes[0].chatHistory[0];
+
+  assert.ok(draft, "visualMarkerDraft must persist in .dmproj");
+  assert.equal(draft.annotations.length, 2);
+  assert.equal(draft.preserveRest, false);
+  assert.equal(draft.generalPrompt, "Mudar iluminação para pôr do sol");
+  assert.equal(draft.generalReferences.length, 1);
+  assert.match(draft.baseImage.url, /^\/api\/project-documents\//);
+  assert.match(draft.candidate.url, /^\/api\/project-documents\//);
+  assert.match(draft.generalReferences[0].url, /^\/api\/project-documents\//);
+  assert.match(draft.annotations[0].referenceImage.url, /^\/api\/project-documents\//);
+  assert.match(hist.baseImageUrl, /^\/api\/project-documents\//);
+  assert.equal(hist.preserveRestUsed, false);
+
+  // Verify candidate, general ref, and per-marker ref media assets resolve physically on disk with exact bytes
+  for (const [url, expectedBytes] of [
+    [draft.candidate.url, "candidate edited image"],
+    [draft.generalReferences[0].url, "general visual reference"],
+    [draft.annotations[0].referenceImage.url, "marker #1 exclusive reference"],
+  ]) {
+    const key = decodeURIComponent(url.split("/").pop());
+    const asset = await repository.asset(created.location.id, key);
+    assert.equal(await fs.readFile(asset.file, "utf8"), expectedBytes);
+  }
 });

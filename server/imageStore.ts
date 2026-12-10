@@ -5,6 +5,41 @@ import { createHash, randomUUID } from "node:crypto";
 const pending = new Map<string, Promise<string>>();
 const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
+const RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"]);
+
+async function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Safely renames a temp file onto a destination on Windows / Google Drive (DriveFS),
+ * retrying transient EPERM/EBUSY/EACCES locks caused by cloud sync or antivirus scanners.
+ */
+export async function safeRename(src: string, dst: string): Promise<void> {
+  const delays = [40, 80, 150, 250, 400, 650];
+  let lastErr: any;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      await fs.rename(src, dst);
+      return;
+    } catch (err: any) {
+      lastErr = err;
+      if (!RETRYABLE_FS_CODES.has(err?.code)) throw err;
+      if (attempt < delays.length) {
+        await sleep(delays[attempt]);
+      }
+    }
+  }
+  // Fallback for stubborn DriveFS locks on existing destination: copy bytes directly and remove temp
+  if (RETRYABLE_FS_CODES.has(lastErr?.code)) {
+    const bytes = await fs.readFile(src);
+    await fs.writeFile(dst, bytes);
+    await fs.unlink(src).catch(() => {});
+    return;
+  }
+  throw lastErr;
+}
+
 /** Reuse identical bytes within this project, including files created by older versions. */
 export async function storeProjectImage(imagesDir: string, buffer: Buffer, ext: string): Promise<string> {
   if (!/^\.(png|jpg|webp|svg)$/.test(ext)) throw new Error("Extensão de imagem inválida.");
@@ -32,10 +67,10 @@ export async function storeProjectImage(imagesDir: string, buffer: Buffer, ext: 
     const temporary = path.join(imagesDir, `.image-${randomUUID()}.tmp`);
     try {
       await fs.writeFile(temporary, buffer, { flag: "wx" });
-      await fs.rename(temporary, path.join(imagesDir, filename));
+      await safeRename(temporary, path.join(imagesDir, filename));
     } finally {
       await fs.unlink(temporary).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== "ENOENT") throw err;
+        if (err.code !== "ENOENT" && !RETRYABLE_FS_CODES.has(err.code || "")) throw err;
       });
     }
     return filename;

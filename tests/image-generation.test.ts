@@ -127,3 +127,103 @@ test("generation route passes selected Google model and reference to the actual 
   assert.deepEqual(sent, { model: "gemini-3-pro-image-preview", prompt: "scene", ref: reference });
   assert.equal(response.isAiGenerated, true);
 });
+
+test("multi-reference dispatch sends labeled images to Gemini Image and image[] multipart to OpenAI GPT Image; rejects text-only models", async () => {
+  const mapRef = { mimeType: "image/png", data: "bWFw", label: "VISUAL ANNOTATION MAP" };
+  const baseRef = { ...reference, label: "BASE IMAGE TO EDIT" };
+
+  // 1. Gemini receives labeled parts for both images + prompt and preserves 16:9 ratio
+  let sentGemini: any;
+  const ai = {
+    models: {
+      generateContent: async (request: any) => {
+        sentGemini = request;
+        return { candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "edited" } }] } }] };
+      },
+    },
+  } as any;
+  const geminiOut = await generateGoogleImage(ai, "gemini-2.5-flash-image", "Edit point 1", [baseRef, mapRef]);
+  assert.equal(geminiOut, "data:image/png;base64,edited");
+  assert.equal(sentGemini.config.imageConfig.aspectRatio, "16:9");
+  assert.deepEqual(sentGemini.contents[0].parts, [
+    { text: "IMAGE 1: BASE IMAGE TO EDIT" },
+    { inlineData: { mimeType: "image/png", data: "cmVmZXJlbmNl" } },
+    { text: "IMAGE 2: VISUAL ANNOTATION MAP" },
+    { inlineData: { mimeType: "image/png", data: "bWFw" } },
+    { text: "Edit point 1" },
+  ]);
+
+  // 2. Imagen rejects multi-reference before making any API call
+  await assert.rejects(
+    generateGoogleImage(ai, "imagen-4.0-generate-001", "Edit point 1", [baseRef, mapRef]),
+    ImageRequestError
+  );
+
+  // 3. OpenAI GPT Image sends image[] multipart entries to /v1/images/edits with label context
+  let openAiForm: FormData | null = null;
+  const openAiOut = await generateOpenAiImage(
+    "fake-key",
+    "gpt-image-2",
+    "Edit point 1",
+    [baseRef, mapRef],
+    (async (url: any, init: any) => {
+      assert.equal(url, "https://api.openai.com/v1/images/edits");
+      openAiForm = init.body;
+      return Response.json({ data: [{ b64_json: "openai_edited" }] });
+    }) as typeof fetch
+  );
+  assert.equal(openAiOut, "data:image/png;base64,openai_edited");
+  assert.ok(openAiForm);
+  const uploadedImages = (openAiForm as FormData).getAll("image[]");
+  assert.equal(uploadedImages.length, 2);
+  assert.match(String((openAiForm as FormData).get("prompt")), /Image 1: BASE IMAGE TO EDIT/);
+  assert.match(String((openAiForm as FormData).get("prompt")), /Image 2: VISUAL ANNOTATION MAP/);
+
+  // 4. DALL-E rejects multi-reference before API call
+  await assert.rejects(
+    generateOpenAiImage("fake-key", "dall-e-3", "Edit point 1", [baseRef, mapRef]),
+    ImageRequestError
+  );
+
+  // 5. Route resolves referenceImages array and forwards to generateGoogleImage
+  const source = readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+  const start = source.indexOf('app.post("/api/storyboard/generate-image"');
+  const end = source.indexOf("// Custom Express global error handler", start);
+  let handler: any, sentRoute: any, routeRes: any;
+  const context = {
+    app: { post: (_: any, fn: any) => (handler = fn) },
+    resolveImageModel, ImageRequestError, openAiImageSize,
+    imageUrlToInlineData: async (u: string) => ({ mimeType: "image/png", data: u === "base" ? "cmVm" : "bWFw" }),
+    getGeminiClient: () => ({}),
+    generateGoogleImage: async (_: any, model: string, prompt: string, ref: any) => {
+      sentRoute = { model, prompt, ref };
+      return "data:image/png;base64,route_edited";
+    },
+    sanitizeErrorMessage: (v: string) => v,
+  };
+  vm.runInNewContext(transformSync(source.slice(start, end), { loader: "ts" }).code, context);
+  const res = { json: (v: any) => (routeRes = v), status: () => res };
+  await handler(
+    {
+      body: {
+        prompt: "Edit marked regions",
+        model: "nano_banana",
+        referenceImages: [
+          { url: "base", role: "base", label: "BASE" },
+          { url: "map", role: "annotation_map", label: "MAP" },
+          { url: "gen", role: "general_reference", label: "GEN" },
+          { url: "mref", role: "annotation_reference", markerNumber: 2, label: "MARKER 2 REF" },
+        ],
+      },
+      get: () => undefined,
+    },
+    res
+  );
+  assert.equal(routeRes.isAiGenerated, true);
+  assert.equal(sentRoute.ref.length, 4);
+  assert.equal(sentRoute.ref[0].role, "base");
+  assert.equal(sentRoute.ref[1].role, "annotation_map");
+  assert.equal(sentRoute.ref[2].role, "general_reference");
+  assert.equal(sentRoute.ref[3].role, "annotation_reference");
+  assert.equal(sentRoute.ref[3].markerNumber, 2);
+});

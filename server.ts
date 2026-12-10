@@ -1,4 +1,4 @@
-import { buildTranscriptionForm } from "./server/audioTranscription";
+import { buildTranscriptionForm, clampAudioBufferForOpenAi, prepareWavChunksForOpenAi, isWhisperHallucinationText } from "./server/audioTranscription";
 import express from "express";
 import path from "path";
 import { GoogleGenAI, Type } from "@google/genai";
@@ -9,6 +9,7 @@ import { execSync, execFile } from "child_process";
 import { generateOpenAiImage, generateGoogleImage, resolveImageModel, ImageRequestError, openAiImageSize } from "./server/imageGeneration";
 import { projectRoutes, projectRepository } from "./server/projectRoutes";
 import { confinedFile } from "./server/projectRepository";
+import { resolvePromptModelRouting } from "./src/lib/batchGenerationUtils";
 
 dotenv.config();
 
@@ -201,6 +202,13 @@ function sanitizeScenes(scenes: any[]): any[] {
 // Enable JSON body parser with generous 500mb limit for projects with heavy Base64 image caches
 app.use(express.json({ limit: "500mb" }));
 app.use(express.urlencoded({ limit: "500mb", extended: true }));
+
+// Lightweight health check for frontend auto-reconnect and startup readiness
+app.get("/api/health", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, pid: process.pid, uptime: Math.round(process.uptime()) });
+});
+
 app.use(projectRoutes());
 
 // Server-side robust session API
@@ -806,16 +814,22 @@ function formatGeminiError(error: any): string {
 // Helper to map fictional or deprecated model names to real, current Gemini model names
 function mapModelName(name: string): string {
   if (!name) return "gemini-2.5-flash";
-  const lower = name.toLowerCase();
+  const lower = name.toLowerCase().trim();
   if (
     lower.includes("gemini-1.5-flash") ||
     lower.includes("gemini-2.0-flash-lite") ||
     lower.includes("gemini-3.1-flash-lite") ||
+    lower.includes("gemini-3.5-flash") ||
+    lower.includes("gemini-3.6-flash") ||
     lower.includes("gemini-flash-latest")
   ) {
     return "gemini-2.5-flash";
   }
-  if (lower === "gemini-3.1-pro-preview" || lower === "gemini-3.1-pro") {
+  if (
+    lower === "gemini-3.1-pro-preview" ||
+    lower === "gemini-3.1-pro" ||
+    lower.includes("gemini-1.5-pro")
+  ) {
     return "gemini-2.5-pro";
   }
   return name;
@@ -1109,7 +1123,7 @@ function localFallbackStoryboardSegmenter(rawText: string, stylePreference: stri
       prompt,
       generationGuidelines: "",
       sceneStylePreference: "auto",
-      promptAiModel: "gemini-3.6-flash",
+      promptAiModel: "gemini-2.5-flash",
       promptTargetTool: "Nano Banana"
     };
   });
@@ -1300,7 +1314,7 @@ app.post("/api/storyboard/test-key", async (req, res) => {
     const ai = getGeminiClient(activeKey);
     // Simple fast content generation test to check if the key works
     const testResult = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
+      model: "gemini-2.5-flash",
       contents: "Respond with the word 'OK' only.",
       config: {
         maxOutputTokens: 5,
@@ -1636,119 +1650,6 @@ function sanitizeProjectName(name?: string): string {
   return clean || "meu-projeto";
 }
 
-function clampAudioBufferForOpenAi(buffer: Buffer, maxBytes: number = 22 * 1024 * 1024): Buffer {
-  if (!buffer || buffer.length <= maxBytes) return buffer;
-
-  const isWav = buffer.length > 44 && buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WAVE";
-  if (!isWav) return buffer;
-
-  try {
-    // Scan RIFF chunks to locate fmt and data chunks reliably even if extra headers exist
-    let offset = 12;
-    let fmtOffset = -1;
-    let fmtSize = 0;
-    let dataOffset = -1;
-    let dataSize = 0;
-
-    while (offset + 8 <= buffer.length) {
-      const chunkId = buffer.toString("ascii", offset, offset + 4);
-      const size = buffer.readUInt32LE(offset + 4);
-      if (chunkId === "fmt ") {
-        fmtOffset = offset + 8;
-        fmtSize = size;
-      } else if (chunkId === "data") {
-        dataOffset = offset + 8;
-        dataSize = size;
-        break;
-      }
-      offset += 8 + size + (size % 2);
-    }
-
-    if (fmtOffset === -1 || dataOffset === -1) {
-      fmtOffset = 20;
-      dataOffset = 44;
-      dataSize = buffer.length - 44;
-    }
-
-    const numChannels = buffer.readUInt16LE(fmtOffset + 2);
-    let sampleRate = buffer.readUInt32LE(fmtOffset + 4);
-    let bitsPerSample = buffer.readUInt16LE(fmtOffset + 14);
-
-    let pcmData = buffer.subarray(dataOffset, Math.min(buffer.length, dataOffset + dataSize));
-    let totalSamples = Math.floor(pcmData.length / (numChannels * (bitsPerSample / 8)));
-
-    // 1. Convert to Mono if Stereo / multi-channel
-    if (numChannels > 1) {
-      const monoBuffer = Buffer.alloc(totalSamples * (bitsPerSample / 8));
-      for (let i = 0; i < totalSamples; i++) {
-        let sum = 0;
-        for (let c = 0; c < numChannels; c++) {
-          if (bitsPerSample === 16) sum += pcmData.readInt16LE((i * numChannels + c) * 2);
-          else if (bitsPerSample === 8) sum += pcmData.readUInt8(i * numChannels + c) - 128;
-        }
-        const avg = sum / numChannels;
-        if (bitsPerSample === 16) monoBuffer.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(avg))), i * 2);
-        else monoBuffer.writeUInt8(Math.max(0, Math.min(255, Math.round(avg) + 128)), i);
-      }
-      pcmData = monoBuffer;
-    }
-
-    // 2. Decimate sample rate accurately to fit maxBytes while preserving 16-bit PCM if possible
-    let decimateRatio = 1;
-    if (pcmData.length > maxBytes) {
-      decimateRatio = Math.ceil(pcmData.length / maxBytes);
-    }
-
-    let newSampleRate = Math.floor(sampleRate / decimateRatio);
-    let newTotalSamples = Math.floor(totalSamples / decimateRatio);
-
-    if (decimateRatio > 1) {
-      const newPcmBuffer = Buffer.alloc(newTotalSamples * (bitsPerSample / 8));
-      for (let i = 0; i < newTotalSamples; i++) {
-        const origIdx = i * decimateRatio;
-        if (bitsPerSample === 16) newPcmBuffer.writeInt16LE(pcmData.readInt16LE(origIdx * 2), i * 2);
-        else newPcmBuffer.writeUInt8(pcmData.readUInt8(origIdx), i);
-      }
-      pcmData = newPcmBuffer;
-      sampleRate = newSampleRate;
-    }
-
-    // 3. Fallback: if STILL > maxBytes (extremely long audio > 30 mins), convert 16-bit to 8-bit
-    if (bitsPerSample === 16 && pcmData.length > maxBytes) {
-      const buffer8bit = Buffer.alloc(newTotalSamples);
-      for (let i = 0; i < newTotalSamples; i++) {
-        const val16 = pcmData.readInt16LE(i * 2);
-        buffer8bit.writeUInt8(Math.max(0, Math.min(255, Math.floor((val16 + 32768) / 256))), i);
-      }
-      pcmData = buffer8bit;
-      bitsPerSample = 8;
-    }
-
-    // Write standard 44-byte WAV header
-    const header = Buffer.alloc(44);
-    header.write("RIFF", 0);
-    header.writeUInt32LE(36 + pcmData.length, 4);
-    header.write("WAVE", 8);
-    header.write("fmt ", 12);
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20); // PCM
-    header.writeUInt16LE(1, 22); // Mono
-    header.writeUInt32LE(sampleRate, 24);
-    header.writeUInt32LE(sampleRate * (bitsPerSample / 8), 28); // Byte rate
-    header.writeUInt16LE(bitsPerSample / 8, 32); // Block align
-    header.writeUInt16LE(bitsPerSample, 34); // Bits per sample
-    header.write("data", 36);
-    header.writeUInt32LE(pcmData.length, 40);
-
-    const result = Buffer.concat([header, pcmData]);
-    console.log(`[Audio Transcoder Server] Downsampled oversized WAV buffer from ${(buffer.length / 1024 / 1024).toFixed(2)}MB down to ${(result.length / 1024 / 1024).toFixed(2)}MB (New SampleRate: ${sampleRate}Hz, Channels: 1, Bits: ${bitsPerSample})`);
-    return result;
-  } catch (err) {
-    console.warn("[Audio Transcoder Server] WAV downsampling failed, keeping original:", err);
-    return buffer;
-  }
-}
-
 function consolidateRawSegments(rawSegments: Array<{ text: string; startTime: number; endTime: number }>) {
   if (!rawSegments || rawSegments.length === 0) return [];
 
@@ -1798,65 +1699,125 @@ function consolidateRawSegments(rawSegments: Array<{ text: string; startTime: nu
   return consolidated;
 }
 
-// Helper to transcribe audio using OpenAI Whisper API
+// Helper to transcribe audio using OpenAI Whisper API (supports 24-bit/32-bit WAVs and chunked long audio)
 async function transcribeAudioOpenAi(apiKey: string, rawAudioBuffer: Buffer, filename: string, audioModel: string = "whisper-1"): Promise<any> {
-  const audioBuffer = clampAudioBufferForOpenAi(rawAudioBuffer);
-  const formData = buildTranscriptionForm(audioBuffer, filename, audioModel);
+  const prepared = prepareWavChunksForOpenAi(rawAudioBuffer);
 
-  const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey.trim()}`
-    },
-    body: formData
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    let exactMsg = errText;
-    let suggestion = "";
-    try {
-      const parsed = JSON.parse(errText);
-      if (parsed?.error?.message) {
-        exactMsg = parsed.error.message;
-        if (exactMsg.includes("does not have access to model") || exactMsg.includes("whisper-1") || response.status === 403) {
-          suggestion = "\n\n💡 Sugestão: O seu projeto de API da OpenAI não possui permissão para usar o modelo 'whisper-1'. Habilite o modelo nas configurações do seu projeto na OpenAI ou alterne manualmente para o Gemini nas opções de transcrição.";
-        } else if (exactMsg.includes("credits are depleted") || exactMsg.includes("billing") || response.status === 429) {
-          suggestion = "\n\n💡 Sugestão: Seus créditos de pré-pagamento na OpenAI foram esgotados. Verifique seu saldo no painel da OpenAI ou alterne manualmente para o Gemini.";
-        } else if (exactMsg.includes("413") || exactMsg.includes("Maximum content size limit") || response.status === 413) {
-          suggestion = "\n\n💡 Sugestão: O tamanho do áudio excedeu o limite máximo de 25 MB imposto pela API da OpenAI. O DiarioMaker irá otimizar a amostragem na próxima tentativa.";
-        }
-      }
-    } catch (_) {}
-    throw new Error(`[OpenAI Whisper API Status ${response.status}] ${exactMsg}${suggestion}`);
+  if (prepared.isWav && prepared.chunks.length === 0) {
+    throw new Error("O arquivo de áudio está completamente em silêncio (nenhum sinal de voz detectado). Verifique o arquivo selecionado antes de transcrever.");
   }
 
-  const data: any = await response.json();
-  const fullScript = String(data.text || "").trim();
-  const segments = Array.isArray(data.segments) ? data.segments : [];
+  const chunks = prepared.isWav
+    ? prepared.chunks
+    : [{ buffer: clampAudioBufferForOpenAi(rawAudioBuffer), startOffsetSeconds: 0, durationSeconds: 0 }];
 
-  const rawScenes = segments.map((seg: any) => ({
-    text: String(seg.text || "").trim(),
-    startTime: typeof seg.start === "number" ? Math.round(seg.start * 100) / 100 : 0,
-    endTime: typeof seg.end === "number" ? Math.round(seg.end * 100) / 100 : 0
-  })).filter((s: any) => s.text.length > 0);
+  const scriptParts: string[] = [];
+  const allRawScenes: Array<{ text: string; startTime: number; endTime: number }> = [];
+  const allTimedWords: Array<{ word: string; start: number; end: number }> = [];
 
-  const scenes = consolidateRawSegments(rawScenes);
+  const baseName = (filename || "narration.wav").replace(/\.[^.]+$/, "");
 
-  const timedWords: any[] = [];
-  if (Array.isArray(data.words)) {
-    data.words.forEach((w: any) => {
-      timedWords.push({
-        word: String(w.word || "").trim(),
-        start: typeof w.start === "number" ? Math.round(w.start * 100) / 100 : 0,
-        end: typeof w.end === "number" ? Math.round(w.end * 100) / 100 : 0
-      });
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx];
+    const chunkFilename = prepared.isWav
+      ? `${baseName}${chunks.length > 1 ? `_part${idx + 1}` : ""}.wav`
+      : (filename || "narration.mp3");
+
+    if (prepared.isWav) {
+      console.log(
+        `[Audio Engine] Transcribing WAV chunk ${idx + 1}/${chunks.length} (offset ${chunk.startOffsetSeconds.toFixed(1)}s, dur ${chunk.durationSeconds.toFixed(1)}s, ${(chunk.buffer.length / 1024 / 1024).toFixed(2)}MB, ${prepared.sampleRate}Hz Mono 16-bit)...`
+      );
+    }
+
+    const formData = buildTranscriptionForm(chunk.buffer, chunkFilename, audioModel);
+
+    const response = await fetch("https://api.openai.com/v1/audio/transcriptions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey.trim()}`
+      },
+      body: formData
     });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      let exactMsg = errText;
+      let suggestion = "";
+      try {
+        const parsed = JSON.parse(errText);
+        if (parsed?.error?.message) {
+          exactMsg = parsed.error.message;
+          if (exactMsg.includes("does not have access to model") || exactMsg.includes("whisper-1") || response.status === 403) {
+            suggestion = "\n\n💡 Sugestão: O seu projeto de API da OpenAI não possui permissão para usar o modelo 'whisper-1'. Habilite o modelo nas configurações do seu projeto na OpenAI ou alterne manualmente para o Gemini nas opções de transcrição.";
+          } else if (exactMsg.includes("credits are depleted") || exactMsg.includes("billing") || response.status === 429) {
+            suggestion = "\n\n💡 Sugestão: Seus créditos de pré-pagamento na OpenAI foram esgotados. Verifique seu saldo no painel da OpenAI ou alterne manualmente para o Gemini.";
+          } else if (exactMsg.includes("413") || exactMsg.includes("Maximum content size limit") || response.status === 413) {
+            suggestion = "\n\n💡 Sugestão: O tamanho do áudio excedeu o limite máximo de 25 MB imposto pela API da OpenAI. O DiarioMaker irá otimizar a amostragem na próxima tentativa.";
+          }
+        }
+      } catch (_) {}
+      throw new Error(`[OpenAI Whisper API Status ${response.status}] ${exactMsg}${suggestion}`);
+    }
+
+    const data: any = await response.json();
+    const rawChunkText = String(data.text || "").trim();
+    const segments = Array.isArray(data.segments) ? data.segments : [];
+    const droppedRanges: Array<[number, number]> = [];
+    const validSegmentTexts: string[] = [];
+
+    for (const seg of segments) {
+      const segText = String(seg.text || "").trim();
+      if (!segText) continue;
+      const segStart = typeof seg.start === "number" ? seg.start : 0;
+      const segEnd = typeof seg.end === "number" ? seg.end : segStart;
+
+      if (isWhisperHallucinationText(segText)) {
+        droppedRanges.push([segStart, segEnd]);
+        continue;
+      }
+
+      validSegmentTexts.push(segText);
+      allRawScenes.push({
+        text: segText,
+        startTime: Math.round((segStart + chunk.startOffsetSeconds) * 100) / 100,
+        endTime: Math.round((segEnd + chunk.startOffsetSeconds) * 100) / 100
+      });
+    }
+
+    if (segments.length > 0) {
+      if (droppedRanges.length > 0) {
+        if (validSegmentTexts.length > 0) scriptParts.push(validSegmentTexts.join(" "));
+      } else if (rawChunkText && !isWhisperHallucinationText(rawChunkText)) {
+        scriptParts.push(rawChunkText);
+      }
+    } else if (rawChunkText && !isWhisperHallucinationText(rawChunkText)) {
+      scriptParts.push(rawChunkText);
+    }
+
+    if (Array.isArray(data.words)) {
+      for (const w of data.words) {
+        const wStart = typeof w.start === "number" ? w.start : 0;
+        const wEnd = typeof w.end === "number" ? w.end : wStart;
+        const inDropped = droppedRanges.some(([ds, de]) => wStart >= ds - 0.05 && wEnd <= de + 0.05);
+        if (inDropped) continue;
+
+        const wordText = String(w.word || "").trim();
+        if (!wordText) continue;
+        allTimedWords.push({
+          word: wordText,
+          start: Math.round((wStart + chunk.startOffsetSeconds) * 100) / 100,
+          end: Math.round((wEnd + chunk.startOffsetSeconds) * 100) / 100
+        });
+      }
+    }
   }
+
+  const fullScript = scriptParts.join(" ").trim();
+  const scenes = consolidateRawSegments(allRawScenes);
 
   return {
     fullScript,
-    timedWords,
+    timedWords: allTimedWords,
     scenes
   };
 }
@@ -2077,7 +2038,13 @@ app.post("/api/storyboard/transcribe-audio", upload.single("audio"), async (req:
         throw new Error("Chave de API OpenAI não encontrada. Por favor, insira sua OpenAI Key no painel Conexões para usar a transcrição via ChatGPT/Whisper.");
       }
       console.log(`[Audio Engine] Transcribing audio via OpenAI (${audioModel})...`);
-      const whisperResult = await transcribeAudioOpenAi(activeOpenAiKey, audioBuffer, req.file?.originalname || "narration.mp3", audioModel);
+      const inferredFilename =
+        req.file?.originalname ||
+        (typeof req.body?.audioPath === "string" && req.body.audioPath.trim()
+          ? path.basename(req.body.audioPath)
+          : "") ||
+        (cleanMime.includes("wav") ? "narration.wav" : "narration.mp3");
+      const whisperResult = await transcribeAudioOpenAi(activeOpenAiKey, audioBuffer, inferredFilename, audioModel);
 
       let audioUrl = "";
       if (req.body?.audioPath && typeof req.body.audioPath === "string" && fs.existsSync(req.body.audioPath)) {
@@ -2248,13 +2215,15 @@ app.post("/api/storyboard/regenerate-scene", async (req, res) => {
     stylePrompt
   } = req.body;
 
-  if (!text || typeof text !== "string") {
-    return res.status(400).json({ error: "Scene text/narration is required" });
+  const safeText = typeof text === "string" ? text.trim() : "";
+  const safeGuidelines = typeof generationGuidelines === "string" ? generationGuidelines.trim() : "";
+  if (!safeText && !safeGuidelines) {
+    return res.status(400).json({ error: "Scene text/narration or creation guidelines are required" });
   }
 
   const activeKey = (req.headers["x-gemini-key"] as string) || customApiKey;
   const isUsingCustomKey = !!(activeKey && activeKey.trim());
-  console.log(`[Gemini API] Scene Regeneration. Model: ${promptAiModel || "gemini-3.6-flash"}. Is custom API key used? ${isUsingCustomKey ? "YES (begins with " + activeKey.trim().substring(0, 6) + ")" : "NO (using public shared key)"}`);
+  console.log(`[Gemini API] Scene Regeneration. Model: ${promptAiModel || "gemini-2.5-flash"}. Is custom API key used? ${isUsingCustomKey ? "YES (begins with " + activeKey.trim().substring(0, 6) + ")" : "NO (using public shared key)"}`);
 
   // Use scene style preference overrides if selected and not "auto"
   const activeStyle = sceneStylePreference && sceneStylePreference !== "auto" ? sceneStylePreference : stylePreference;
@@ -2306,19 +2275,27 @@ Styling Directive: ${styleGuidance}
 ${directionPrompt}
 ${toolGuidance}${connectedContext}`;
 
-  const modelToUse = promptAiModel || "gemini-3.6-flash";
-  const openAiKey = req.headers["x-openai-key"] as string;
-  const openAiModel = req.headers["x-openai-model"] as string || "gpt-4o-mini";
-  const useOpenAi = (
-    promptAiModel === "chatgpt" ||
-    promptAiModel === "gpt-4o-mini" ||
-    promptAiModel === "gpt-4o" ||
-    promptAiModel?.startsWith("gpt-") ||
-    promptAiModel?.includes("openai") ||
-    req.headers["x-use-openai"] === "true"
-  ) && !!openAiKey;
+  const headerOpenAiKey = (req.headers["x-openai-key"] as string) || "";
+  const effectiveOpenAiKey = headerOpenAiKey || loadUserConfig()?.customOpenAiKey || process.env.OPENAI_API_KEY || "";
+  const headerOpenAiModel = (req.headers["x-openai-model"] as string) || "gpt-4o-mini";
+  const promptRouting = resolvePromptModelRouting({
+    scenePromptModel: promptAiModel,
+    useOpenAiForPrompts: req.headers["x-use-openai"] === "true",
+    defaultOpenAiModel: headerOpenAiModel,
+    defaultGeminiModel: "gemini-2.5-flash",
+    hasOpenAiKey: Boolean(effectiveOpenAiKey),
+  });
+  const modelToUse = promptRouting.model;
+  const openAiKey = effectiveOpenAiKey;
+  const openAiModel = promptRouting.provider === "openai" ? promptRouting.model : headerOpenAiModel;
+  const useOpenAi = promptRouting.provider === "openai";
 
   if (useOpenAi) {
+    if (!openAiKey) {
+      return res.status(400).json({
+        error: `Insira uma chave OpenAI válida nas configurações para usar o modelo selecionado (${openAiModel}).`
+      });
+    }
     console.log(`[OpenAI API] Scene Regeneration using model: ${openAiModel}`);
     try {
       const systemInstructionWithJsonPrompt = `${SYSTEM_INSTRUCTION}\nYou MUST return a JSON object containing exactly:
@@ -2386,7 +2363,7 @@ ${toolGuidance}${connectedContext}`;
     });
   } catch (error: any) {
     console.error(`[Gemini API] Scene regeneration failed on requested model ${modelToUse}:`, error);
-    if (openAiKey) {
+    if (headerOpenAiKey && !promptRouting.explicit) {
       console.log("[Gemini API] Scene regeneration Gemini failed. Auto-falling back to OpenAI...");
       try {
         const systemInstructionWithJsonPrompt = `${SYSTEM_INSTRUCTION}\nYou MUST return a JSON object containing exactly:
@@ -2502,18 +2479,24 @@ You must respond with a JSON object following this EXACT schema:
 
 Make sure your response matches the JSON structure perfectly.`;
 
-  const openAiKey = req.headers["x-openai-key"] as string;
-  const requestedTextModel = (req.body?.model || req.headers["x-openai-model"] || "gpt-4o-mini") as string;
-  const openAiModel = requestedTextModel.replace(/^openai:/, "");
-  const useOpenAi = (
-    req.headers["x-use-openai"] === "true" ||
-    openAiModel.startsWith("gpt-") ||
-    openAiModel.startsWith("o1") ||
-    openAiModel.startsWith("o3") ||
-    openAiModel.includes("openai")
-  ) && !!openAiKey;
+  const openAiKey = (req.headers["x-openai-key"] as string) || loadUserConfig()?.customOpenAiKey || process.env.OPENAI_API_KEY || "";
+  const headerChatOpenAiModel = (req.headers["x-openai-model"] as string) || "gpt-4o-mini";
+  const chatRouting = resolvePromptModelRouting({
+    scenePromptModel: req.body?.model,
+    useOpenAiForPrompts: req.headers["x-use-openai"] === "true",
+    defaultOpenAiModel: headerChatOpenAiModel,
+    defaultGeminiModel: "gemini-2.5-flash",
+    hasOpenAiKey: Boolean(openAiKey),
+  });
+  const openAiModel = chatRouting.provider === "openai" ? chatRouting.model : headerChatOpenAiModel;
+  const useOpenAi = chatRouting.provider === "openai";
 
   if (useOpenAi) {
+    if (!openAiKey) {
+      return res.status(400).json({
+        error: `Insira uma chave OpenAI válida nas configurações para usar o modelo selecionado (${openAiModel}).`
+      });
+    }
     console.log(`[OpenAI API] Chat Visual Editor using model: ${openAiModel}`);
     try {
       const gptOutput = await callOpenAiChat(
@@ -2577,6 +2560,13 @@ Make sure your response matches the JSON structure perfectly.`;
       text: `Instrução de edição solicitada pelo usuário: "${userMessage}"`
     });
 
+    let requestedModel = (req.body?.model || "gemini-2.5-flash") as string;
+    if (requestedModel.startsWith("gpt-") || requestedModel.startsWith("o1") || requestedModel.startsWith("o3") || requestedModel.startsWith("openai:")) {
+      requestedModel = "gemini-2.5-flash";
+    }
+    const mappedModel = mapModelName(requestedModel);
+    console.log(`[Gemini API] Chat-edit routing model: ${requestedModel} -> ${mappedModel}`);
+
     const { response, modelUsed } = await callGeminiWithRetry((modelName) => ai.models.generateContent({
       model: modelName,
       contents: { parts: contents },
@@ -2594,7 +2584,7 @@ Make sure your response matches the JSON structure perfectly.`;
           required: ["assistantText", "reasoning", "newDescription", "newPrompt"]
         }
       }
-    }), "gemini-3.6-flash", ["gemini-3.1-flash-lite", "gemini-flash-latest"], 1000, req);
+    }), mappedModel, ["gemini-2.5-flash", "gemini-2.5-pro"], 1000, req);
 
     const textOutput = response.text;
     if (!textOutput) {
@@ -2740,11 +2730,41 @@ function getCinematicFallbackImage(prompt: string, searchQuery: string, model: s
 // Art Studio dynamic image rendering engine for Nano Banana model suites
 app.post("/api/storyboard/generate-image", async (req, res) => {
   try {
-    const { prompt, model, visualInstructionImage, customApiKey } = req.body;
+    const { prompt, model, visualInstructionImage, referenceImages, customApiKey } = req.body;
     if (!prompt || typeof prompt !== "string") throw new ImageRequestError("O prompt de imagem é obrigatório.");
     const selected = resolveImageModel(model, req.get("x-openai-dalle-model") || undefined);
-    const reference = visualInstructionImage ? await imageUrlToInlineData(visualInstructionImage) : null;
-    if (visualInstructionImage && !reference) throw new ImageRequestError("Não foi possível ler a imagem de referência.");
+
+    let reference: any = null;
+    if (Array.isArray(referenceImages) && referenceImages.length > 0) {
+      const allowedRoles = new Set(["base", "annotation_map", "general_reference", "annotation_reference"]);
+      const resolvedRefs = [];
+      for (const item of referenceImages) {
+        const refUrl = typeof item === "string" ? item : item?.url;
+        const refLabel = typeof item === "object" && item?.label ? String(item.label) : undefined;
+        const refRole =
+          typeof item === "object" && typeof item?.role === "string" && allowedRoles.has(item.role)
+            ? item.role
+            : undefined;
+        const refMarkerNumber =
+          typeof item === "object" && typeof item?.markerNumber === "number" && Number.isFinite(item.markerNumber)
+            ? item.markerNumber
+            : undefined;
+        if (!refUrl || typeof refUrl !== "string") continue;
+        const inline = await imageUrlToInlineData(refUrl);
+        if (!inline) throw new ImageRequestError("Não foi possível ler uma das imagens de referência.");
+        resolvedRefs.push({
+          ...inline,
+          ...(refLabel ? { label: refLabel } : {}),
+          ...(refRole ? { role: refRole } : {}),
+          ...(refMarkerNumber ? { markerNumber: refMarkerNumber } : {}),
+        });
+      }
+      reference = resolvedRefs.length > 0 ? resolvedRefs : null;
+    } else if (visualInstructionImage) {
+      reference = await imageUrlToInlineData(visualInstructionImage);
+      if (!reference) throw new ImageRequestError("Não foi possível ler a imagem de referência.");
+    }
+
     let imageUrl: string;
     if (selected.provider === "openai") {
       const key = req.get("x-openai-key") || loadUserConfig()?.customOpenAiKey || process.env.OPENAI_API_KEY;
@@ -2798,5 +2818,18 @@ async function startServer() {
 }
 
 if (process.env.NODE_ENV !== "test") {
+  // Prevent transient OS/DriveFS/socket errors from silently killing the local server
+  process.on("unhandledRejection", (reason: any) => {
+    console.error("[Server Guard] Unhandled Rejection:", reason);
+    logErrorToFile("UnhandledRejection", reason);
+  });
+  process.on("uncaughtException", (err: any) => {
+    console.error("[Server Guard] Uncaught Exception:", err);
+    logErrorToFile("UncaughtException", err);
+    if (err?.code === "EADDRINUSE") {
+      console.error(`[Server Guard] Porta ${PORT} já está em uso por outra instância do DiarioMaker.`);
+      process.exit(1);
+    }
+  });
   startServer();
 }

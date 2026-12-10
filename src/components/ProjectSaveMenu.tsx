@@ -28,10 +28,17 @@ export default function ProjectSaveMenu({ disabled, busy, name, onSave, onSaveAs
 
   useEffect(() => {
     const outside = (e: PointerEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(false); };
-    const escape = (e: KeyboardEvent) => { if (e.key === "Escape" && !running && !busy) { setOpen(false); setDialog(null); } };
-    document.addEventListener("pointerdown", outside); document.addEventListener("keydown", escape);
-    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
-  }, [running, busy]);
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && (open || dialog) && !running && !busy) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setOpen(false);
+        setDialog(null);
+      }
+    };
+    document.addEventListener("pointerdown", outside); document.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape, true); };
+  }, [open, dialog, running, busy]);
   const execute = async (action: () => Promise<void>) => {
     setError(""); setRunning(true);
     try { await action(); setDialog(null); setOpen(false); }

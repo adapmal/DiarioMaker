@@ -2,17 +2,18 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import JSZip from "jszip";
-import { storeProjectImage } from "./imageStore";
+import { storeProjectImage, safeRename } from "./imageStore";
 
 export class ProjectError extends Error {
   constructor(message: string, public status = 400) { super(message); }
 }
 export interface ProjectLocation { id: string; root: string; fileName: string; name: string; revision: number; legacyFolder?: string }
+export interface ProjectDocumentResult { location: ProjectLocation; data: any; updatedAt: string; warning?: string }
 interface Asset { path: string; mime: string; hash: string; size: number }
 interface Document { format: "diariomaker"; version: 2; id: string; name: string; revision: number; updatedAt: string; assets: Record<string, Asset>; state: any; operationId?: string }
 interface Registry { current?: string; documents: Record<string, ProjectLocation> }
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
-const mediaKeys = new Set(["url", "imageUrl", "generatedImageUrl", "visualInstructionImage", "scriptReferenceImage", "audioNarrationUrl", "audioUrl", "currentImageUrl"]);
+const mediaKeys = new Set(["url", "imageUrl", "generatedImageUrl", "visualInstructionImage", "scriptReferenceImage", "audioNarrationUrl", "audioUrl", "currentImageUrl", "baseImageUrl"]);
 const secretKeys = /^(customGeminiKey|customOpenAiKey|openAiKey|customApiKey|apiKey|geminiApiKey|openaiApiKey|secrets|secret)$/i;
 const mimeByExtension: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml", ".gif": "image/gif", ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg", ".flac": "audio/flac" };
 
@@ -46,14 +47,36 @@ export async function confinedFile(root: string, relative: string) {
   if (!within(realRoot, real) || !(await fs.stat(real)).isFile()) throw new ProjectError("Arquivo fora da pasta autorizada.", 403);
   return real;
 }
+const RETRYABLE_READ_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOENT"]);
+
+async function readJsonWithRetry<T = any>(file: string): Promise<T> {
+  const delays = [40, 100, 200];
+  let lastErr: any;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      return JSON.parse(await fs.readFile(file, "utf8"));
+    } catch (err: any) {
+      lastErr = err;
+      const retryable = RETRYABLE_READ_CODES.has(err?.code) || err instanceof SyntaxError;
+      if (!retryable || attempt >= delays.length) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+  }
+  throw lastErr;
+}
+
 export async function atomicJson(target: string, data: unknown) {
   await fs.mkdir(path.dirname(target), { recursive: true });
   const tmp = target + ".tmp-" + randomUUID();
   try {
     const file = await fs.open(tmp, "wx");
     try { await file.writeFile(JSON.stringify(data, null, 2), "utf8"); await file.sync(); } finally { await file.close(); }
-    await fs.rename(tmp, target);
-  } finally { await fs.unlink(tmp).catch(err => { if (err.code !== "ENOENT") throw err; }); }
+    await safeRename(tmp, target);
+  } finally {
+    await fs.unlink(tmp).catch((err: any) => {
+      if (err.code !== "ENOENT" && err.code !== "EPERM" && err.code !== "EBUSY") throw err;
+    });
+  }
 }
 async function exists(file: string) { try { await fs.stat(file); return true; } catch (err: any) { if (err.code === "ENOENT") return false; throw err; } }
 async function walk(root: string, dir = ""): Promise<string[]> {
@@ -69,11 +92,19 @@ async function walk(root: string, dir = ""): Promise<string[]> {
 
 export class ProjectRepository {
   private tail: Promise<unknown> = Promise.resolve();
+  private assetIndexCache = new Map<string, { root: string; assets: Record<string, Asset> }>();
   constructor(public workspace: string, _legacyParam?: any) {}
   private get registryFile() { return path.join(this.workspace, "project_registry.json"); }
+  private rememberAssets(p: ProjectLocation, d: Document) {
+    this.assetIndexCache.set(p.id, { root: p.root, assets: { ...d.assets } });
+  }
+  private invalidateAssetCache(id?: string) {
+    if (id) this.assetIndexCache.delete(id);
+    else this.assetIndexCache.clear();
+  }
   private async registry(): Promise<Registry> {
     if (!await exists(this.registryFile)) return { documents: {} };
-    return JSON.parse(await fs.readFile(this.registryFile, "utf8"));
+    return readJsonWithRetry<Registry>(this.registryFile);
   }
   private serial<T>(work: () => Promise<T>): Promise<T> {
     const result = this.tail.then(work); this.tail = result.catch(() => {}); return result;
@@ -81,12 +112,25 @@ export class ProjectRepository {
   private async record(id: string) {
     const r = await this.registry(); const p = r.documents[id];
     if (!p) throw new ProjectError("Projeto não registrado. Abra o arquivo .dmproj novamente.", 404);
+    const parts = path.normalize(p.root).split(path.sep);
+    const backupsIdx = parts.lastIndexOf("backups");
+    if (backupsIdx !== -1 && backupsIdx < parts.length) {
+      const candidateRoot = parts.slice(0, backupsIdx).join(path.sep);
+      if (candidateRoot && await exists(candidateRoot)) {
+        const oldFullPath = path.resolve(p.root, p.fileName);
+        p.root = candidateRoot;
+        p.fileName = path.relative(candidateRoot, oldFullPath).replace(/\\/g, "/");
+        r.documents[id] = p;
+        await atomicJson(this.registryFile, r).catch(() => {});
+      }
+    }
     return p;
   }
   private async document(p: ProjectLocation): Promise<Document> {
     const file = await confinedFile(p.root, p.fileName);
-    const doc = JSON.parse(await fs.readFile(file, "utf8"));
+    const doc = await readJsonWithRetry<Document>(file);
     if (doc.format !== "diariomaker" || doc.version !== 2 || doc.id !== p.id || !Array.isArray(doc.state?.scenes)) throw new ProjectError("Arquivo de projeto inválido ou versão não suportada.");
+    this.rememberAssets(p, doc);
     return doc;
   }
   private hydrate(doc: Document, id: string): any {
@@ -98,15 +142,64 @@ export class ProjectRepository {
     };
     return { ...visit(doc.state), projectName: doc.name };
   }
-  private result(p: ProjectLocation, d: Document) { return { location: { ...p, name: d.name, revision: d.revision }, data: this.hydrate(d, p.id), updatedAt: d.updatedAt }; }
+  private result(p: ProjectLocation, d: Document): ProjectDocumentResult { return { location: { ...p, name: d.name, revision: d.revision }, data: this.hydrate(d, p.id), updatedAt: d.updatedAt }; }
   async list() { return Object.values((await this.registry()).documents); }
   async current() { const r = await this.registry(); return r.current ? this.load(r.current) : null; }
   async load(id: string) { const p = await this.record(id); return this.result(p, await this.document(p)); }
   async root(id: string) { return (await this.record(id)).root; }
   async asset(id: string, key: string) {
-    const p = await this.record(id); const d = await this.document(p); const asset = d.assets[key];
-    if (!asset) throw new ProjectError("Mídia não encontrada.", 404);
-    return { file: await confinedFile(p.root, asset.path), mime: asset.mime };
+    const resolveAssetPath = async (root: string, assetPath: string, mime: string) => {
+      try {
+        return { file: await confinedFile(root, assetPath), mime };
+      } catch (err) {
+        const parts = path.normalize(root).split(path.sep);
+        const backupsIdx = parts.lastIndexOf("backups");
+        if (backupsIdx !== -1) {
+          const candidateRoot = parts.slice(0, backupsIdx).join(path.sep);
+          if (candidateRoot && candidateRoot !== root && await exists(candidateRoot)) {
+            try {
+              return { file: await confinedFile(candidateRoot, assetPath), mime };
+            } catch {}
+          }
+        }
+        throw err;
+      }
+    };
+
+    // 1. Fast path: resolve from in-memory asset index (avoids re-reading .dmproj from Google Drive on every <img> request)
+    const cached = this.assetIndexCache.get(id);
+    if (cached && cached.assets[key]) {
+      try {
+        return await resolveAssetPath(cached.root, cached.assets[key].path, cached.assets[key].mime);
+      } catch {
+        // Cache may be stale (e.g. project moved) — fall through to authoritative reload
+        this.assetIndexCache.delete(id);
+      }
+    }
+
+    // 2. Authoritative load from registry + document (populates cache)
+    const p = await this.record(id);
+    const d = await this.document(p);
+    const asset = d.assets[key];
+    if (asset) {
+      return await resolveAssetPath(p.root, asset.path, asset.mime);
+    }
+
+    // 3. Direct content-hash fallback: if image was written to midias/imagens/ before .dmproj finished committing
+    const hashMatch = /^([a-f0-9]{64})(\.(png|jpe?g|webp|svg|gif))$/i.exec(key);
+    if (hashMatch) {
+      const ext = hashMatch[2].toLowerCase();
+      const mime = mimeByExtension[ext];
+      if (mime) {
+        for (const rel of [`midias/imagens/imagem_${hashMatch[1]}${ext}`, `midias/imagens/${hashMatch[1]}${ext}`]) {
+          try {
+            return { file: await confinedFile(p.root, rel), mime };
+          } catch {}
+        }
+      }
+    }
+
+    throw new ProjectError("Mídia não encontrada.", 404);
   }
   async legacyRoot(folder: string) {
     const r = await this.registry();
@@ -198,7 +291,7 @@ export class ProjectRepository {
         }
         const own = `/api/project-documents/${p.id}/assets/`;
         if (url.startsWith(own)) {
-          const keyName = decodeURIComponent(url.slice(own.length));
+          const keyName = decodeURIComponent(url.slice(own.length).split("?")[0]);
           if (doc.assets[keyName]) {
             try {
               await confinedFile(p.root, doc.assets[keyName].path);
@@ -232,7 +325,7 @@ export class ProjectRepository {
         }
         if (!await exists(target)) {
           const temp = target + ".tmp-" + randomUUID();
-          await fs.writeFile(temp, bytes, { flag: "wx" }); await fs.rename(temp, target);
+          await fs.writeFile(temp, bytes, { flag: "wx" }); await safeRename(temp, target);
         } else if (hash(await fs.readFile(await confinedFile(p.root, relative))) !== digest) throw new ProjectError("Arquivo de mídia corrompido no destino.");
         doc.assets[keyName] = { path: relative, mime, hash: digest, size: bytes.length };
         return `asset://${keyName}`;
@@ -262,6 +355,7 @@ export class ProjectRepository {
     if (!fresh) await atomicJson(path.join(p.root, "backups", p.id, `r${old.revision}.dmproj`), old);
     await fs.mkdir(path.join(p.root, "cache", p.id), { recursive: true });
     await atomicJson(path.join(p.root, p.fileName), d);
+    this.rememberAssets(p, d);
     const registry = await this.registry();
     registry.current = p.id; registry.documents[p.id] = { ...p, revision: d.revision };
     await atomicJson(this.registryFile, registry);
@@ -419,8 +513,8 @@ export class ProjectRepository {
     await atomicJson(this.registryFile, r);
     return this.result(p, doc);
   }
-  open(file: string) {
-    return this.serial(async () => {
+  open(file: string): Promise<ProjectDocumentResult> {
+    return this.serial<ProjectDocumentResult>(async () => {
       const real = await fs.realpath(file);
       const lower = real.toLowerCase();
       if (lower.endsWith(".dmaker") || lower.endsWith(".zip") || lower.endsWith(".diariomaker")) {
@@ -429,7 +523,43 @@ export class ProjectRepository {
       if (!lower.endsWith(".dmproj")) throw new ProjectError("Selecione um arquivo .dmproj ou pacote .dmaker.");
       const d: Document = JSON.parse(await fs.readFile(real, "utf8"));
       if (d.format !== "diariomaker" || d.version !== 2 || !Array.isArray(d.state?.scenes) || !/^[\w-]+$/.test(d.id)) throw new ProjectError("Arquivo de projeto inválido.");
-      const p = { id: d.id, root: path.dirname(real), fileName: path.basename(real), name: d.name, revision: d.revision };
+      let root = path.dirname(real);
+      let fileName = path.basename(real);
+
+      const parts = path.normalize(real).split(path.sep);
+      const backupsIdx = parts.lastIndexOf("backups");
+      if (backupsIdx !== -1 && backupsIdx < parts.length - 1) {
+        const candidateRoot = parts.slice(0, backupsIdx).join(path.sep);
+        if (candidateRoot && await exists(candidateRoot)) {
+          root = candidateRoot;
+          const targetPath = path.join(root, `${d.name}.dmproj`);
+          let isSameExisting = false;
+          if (await exists(targetPath)) {
+            try {
+              const existing: Document = JSON.parse(await fs.readFile(targetPath, "utf8"));
+              if (existing.id === d.id && existing.revision === d.revision) {
+                isSameExisting = true;
+                fileName = path.basename(targetPath);
+              }
+            } catch {}
+          }
+          if (!isSameExisting) {
+            let baseName = d.name.endsWith(" - restaurado") ? d.name : `${d.name} - restaurado`;
+            let restoredFile = `${baseName}.dmproj`;
+            let c = 1;
+            while (await exists(path.join(root, restoredFile))) {
+              restoredFile = `${baseName} (${c++}).dmproj`;
+            }
+            d.name = path.basename(restoredFile, ".dmproj");
+            d.id = randomUUID();
+            d.updatedAt = new Date().toISOString();
+            await atomicJson(path.join(root, restoredFile), d);
+            fileName = restoredFile;
+          }
+        }
+      }
+
+      const p = { id: d.id, root, fileName, name: d.name, revision: d.revision };
       let missingCount = 0;
       for (const a of Object.values(d.assets)) {
         try {
@@ -443,7 +573,7 @@ export class ProjectRepository {
         const newId = randomUUID();
         d.id = newId;
         p.id = newId;
-        await atomicJson(real, d);
+        await atomicJson(path.join(p.root, p.fileName), d);
       }
       r.documents[p.id] = p; r.current = p.id; await atomicJson(this.registryFile, r);
       const res = this.result(p, d);
@@ -525,6 +655,7 @@ export class ProjectRepository {
       }
       r.documents[nextId] = next;
       await atomicJson(this.registryFile, r);
+      this.invalidateAssetCache();
       let warning: string | undefined;
       if (mode === "move") {
         // Remove only verified files inside the exact registered source root. No recursive rm.

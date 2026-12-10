@@ -1,10 +1,28 @@
 import { sceneDisplayNumber } from "../lib/sceneNumber";
 import React, { useRef, useState, useEffect } from "react";
 import { createPortal } from "react-dom";
-import { StoryboardScene, StylePreference, ConnectionGroup, ArtisticStyle, StudioChatMessage } from "../types";
+import { StoryboardScene, StylePreference, ConnectionGroup, ArtisticStyle, StudioChatMessage, VisualAnnotation, VisualMarkerDraft, VisualStudioAttempt } from "../types";
 import { getCachedImage } from "../lib/cacheStore";
-import { downloadSingleImageFile } from "../lib/imageUtils";
+import { downloadSingleImageFile, isSameImage } from "../lib/imageUtils";
+import { formatModelDisplayLabel } from "../lib/modelLabel";
 import { secondsToSMPTE, formatDuration, formatShortTimecode, parseShortTimecode } from "../lib/timecodeUtils";
+import { resolvePromptModelRouting } from "../lib/batchGenerationUtils";
+import { createCleanMarkerDraft } from "../lib/visualAnnotations";
+import StudioVisualMarker, { type UnifiedStudioGeneratePayload } from "./StudioVisualMarker";
+import {
+  reconcileManualEditSession,
+  resolveEditSessionConflicts,
+  computeSplitNarrationParts,
+  hasOpenTopModal,
+  shouldCommitOnOutsidePointerDown,
+  shouldCancelEditOnEscape,
+  type ManualEditDraft,
+  type ManualEditField,
+  type EditSessionConflict,
+  type ConflictResolutionChoice,
+  type SplitDraftEdits,
+  type MergeDraftEdits,
+} from "../lib/editSessionUtils";
 import { 
   Scissors, 
   ChevronUp, 
@@ -28,6 +46,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Loader2,
+  Crosshair,
   Upload,
   Download,
   Copy,
@@ -62,8 +81,8 @@ interface StoryboardCardProps {
   index: number;
   totalScenes: number;
   onUpdate: (id: string, fields: Partial<StoryboardScene>) => void;
-  onSplit: (index: number, splitText1: string, splitText2: string) => void;
-  onMerge: (index: number) => void;
+  onSplit: (index: number, splitText1: string, splitText2: string, draftEdits?: SplitDraftEdits) => void;
+  onMerge: (index: number, draftEdits?: MergeDraftEdits) => void;
   onRegenerate: (index: number, andGenerateImage?: boolean) => void;
   onDelete: (index: number) => void;
   onMoveUp: (index: number) => void;
@@ -94,41 +113,114 @@ interface StoryboardCardProps {
   audioNarrationUrl?: string;
   artisticStyles?: ArtisticStyle[];
   fps?: number;
+  isMarkerGenerating?: boolean;
+  markerError?: string;
+  onUpdateMarkerDraft?: (sceneId: string, draft: VisualMarkerDraft | undefined) => void;
+  onRunVisualMarker?: (
+    sceneId: string,
+    payload: UnifiedStudioGeneratePayload
+  ) => Promise<void> | void;
+  onApplyMarkerCandidate?: (sceneId: string, explicitAttempt?: VisualStudioAttempt) => void;
+  onContinueEditingMarkerCandidate?: (sceneId: string) => void;
+  onDismissStudioDraft?: (sceneId: string, latestDraft?: VisualMarkerDraft) => void;
 }
 
-function formatModelDisplayLabel(m: string, defaultOpenAiModel?: string): { badge: string; display: string } {
-  if (!m) return { badge: "IA", display: "padrão" };
-  const lower = m.toLowerCase();
+function appendRetryParam(url: string): string {
+  if (!url || url.startsWith("data:") || url.startsWith("blob:")) return url;
+  const cleanUrl = url.replace(/([?&])retry=\d+(&|$)/, (_, sep, trailing) => (trailing ? sep : "")).replace(/[?&]$/, "");
+  const separator = cleanUrl.includes("?") ? "&" : "?";
+  return `${cleanUrl}${separator}retry=${Date.now()}`;
+}
 
-  // Ollama models
-  if (lower.startsWith("ollama:") || lower.includes("ollama")) {
-    const rawName = m.replace(/^ollama:/i, "").split(":")[0];
-    const parts = rawName.split("/");
-    const shortName = parts.pop() || rawName;
-    const truncated = shortName.length > 16 ? shortName.slice(0, 14) + "..." : shortName;
-    return { badge: "🦙 Ollama", display: truncated };
+function ResilientImage({
+  url,
+  alt,
+  className,
+  loading = "lazy",
+}: {
+  url: string;
+  alt: string;
+  className?: string;
+  loading?: "lazy" | "eager";
+}) {
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(url && url.startsWith("idb://") ? null : url);
+  const [renderSrc, setRenderSrc] = useState<string | null>(url && url.startsWith("idb://") ? null : url);
+  const retryCountRef = useRef(0);
+  const hasErrorRef = useRef(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    let isMounted = true;
+    retryCountRef.current = 0;
+    hasErrorRef.current = false;
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+
+    if (url && url.startsWith("idb://")) {
+      const key = url.replace("idb://", "");
+      getCachedImage(key).then((realData) => {
+        if (isMounted) {
+          setResolvedUrl(realData);
+          setRenderSrc(realData);
+        }
+      });
+    } else {
+      setResolvedUrl(url);
+      setRenderSrc(url);
+    }
+    return () => {
+      isMounted = false;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
+  }, [url]);
+
+  useEffect(() => {
+    const onReconnected = () => {
+      if (hasErrorRef.current && resolvedUrl && !resolvedUrl.startsWith("data:")) {
+        retryCountRef.current = 0;
+        hasErrorRef.current = false;
+        setRenderSrc(appendRetryParam(resolvedUrl));
+      }
+    };
+    window.addEventListener("diariomaker-server-reconnected", onReconnected);
+    return () => window.removeEventListener("diariomaker-server-reconnected", onReconnected);
+  }, [resolvedUrl]);
+
+  if (!renderSrc) {
+    return <div className="w-full h-full bg-zinc-900 animate-pulse" />;
   }
 
-  // OpenAI models
-  if (lower.startsWith("openai:") || lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower === "chatgpt_dalle3") {
-    let clean = m.replace(/^openai:/i, "");
-    if (clean === "chatgpt_dalle3") clean = defaultOpenAiModel || "gpt-image-2";
-    const truncated = clean.length > 18 ? clean.slice(0, 15) + "..." : clean;
-    return { badge: "🎨 OpenAI", display: truncated };
-  }
+  const retryDelays = [800, 2000, 4000, 8000];
 
-  // Google models
-  if (lower.startsWith("gemini") || lower.startsWith("imagen") || lower.startsWith("nano_banana")) {
-    let clean = m;
-    if (m === "nano_banana") clean = "NB2 Lite";
-    else if (m === "nano_banana_pro") clean = "NB Pro";
-    else if (m === "nano_banana_2") clean = "NB2";
-    const truncated = clean.length > 18 ? clean.slice(0, 15) + "..." : clean;
-    return { badge: "♊ Google", display: truncated };
-  }
+  return (
+    <img
+      src={renderSrc}
+      alt={alt}
+      className={className}
+      loading={loading}
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onLoad={() => {
+        hasErrorRef.current = false;
+        retryCountRef.current = 0;
+      }}
+      onError={() => {
+        hasErrorRef.current = true;
+        if (!resolvedUrl || resolvedUrl.startsWith("data:")) return;
+        const attempt = retryCountRef.current;
+        if (attempt < retryDelays.length) {
+          retryCountRef.current = attempt + 1;
+          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = setTimeout(() => {
+            setRenderSrc(appendRetryParam(resolvedUrl));
+          }, retryDelays[attempt]);
+        }
+      }}
+    />
+  );
+}
 
-  const truncated = m.length > 18 ? m.slice(0, 15) + "..." : m;
-  return { badge: "⚡ IA", display: truncated };
+function VersionThumbnailImg({ url, alt }: { url: string; alt: string }) {
+  return <ResilientImage url={url} alt={alt} className="w-full h-full object-cover" loading="lazy" />;
 }
 
 function StoryboardCardComponent({
@@ -167,10 +259,23 @@ function StoryboardCardComponent({
   enabledImageModels = ["nano_banana", "nano_banana_pro", "nano_banana_2", "chatgpt_dalle3"],
   audioNarrationUrl,
   artisticStyles = [],
-  fps = 24
+  fps = 24,
+  isMarkerGenerating = false,
+  markerError,
+  onUpdateMarkerDraft,
+  onRunVisualMarker,
+  onApplyMarkerCandidate,
+  onContinueEditingMarkerCandidate,
+  onDismissStudioDraft,
 }: StoryboardCardProps) {
   const narrationRef = useRef<HTMLTextAreaElement>(null);
+  const editSessionRef = useRef<HTMLDivElement>(null);
+  const lastNarrationCursorRef = useRef<number | null>(null);
   const [isManualEditing, setIsManualEditing] = useState(false);
+  const isManualEditingRef = useRef(false);
+  const editBaselineRef = useRef<ManualEditDraft>({ text: scene.text, description: scene.description, prompt: scene.prompt });
+  const [editConflicts, setEditConflicts] = useState<EditSessionConflict[]>([]);
+  const [editConflictChoices, setEditConflictChoices] = useState<Partial<Record<ManualEditField, ConflictResolutionChoice>>>({});
   const [copied, setCopied] = useState(false);
   const [promptInputCopied, setPromptInputCopied] = useState(false);
 
@@ -263,31 +368,90 @@ function StoryboardCardComponent({
   const [localText, setLocalText] = useState(scene.text);
   const [localDescription, setLocalDescription] = useState(scene.description);
   const [localPrompt, setLocalPrompt] = useState(scene.prompt);
+  const localTextRef = useRef(scene.text);
+  const localDescriptionRef = useRef(scene.description);
+  const localPromptRef = useRef(scene.prompt);
 
-  // New scene-specific parameters
+  const updateLocalText = (val: string) => {
+    localTextRef.current = val;
+    setLocalText(val);
+  };
+  const updateLocalDescription = (val: string) => {
+    localDescriptionRef.current = val;
+    setLocalDescription(val);
+  };
+  const updateLocalPrompt = (val: string) => {
+    localPromptRef.current = val;
+    setLocalPrompt(val);
+  };
+
+  // New scene-specific parameters (independent of the manual narration/description/prompt edit session)
   const [localGuidelines, setLocalGuidelines] = useState(scene.generationGuidelines || "");
+  const lastSyncedGuidelinesRef = useRef(scene.generationGuidelines || "");
+  const guidelinesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const commitGuidelines = (val: string) => {
+    if (guidelinesSyncTimerRef.current) {
+      clearTimeout(guidelinesSyncTimerRef.current);
+      guidelinesSyncTimerRef.current = undefined;
+    }
+    if (val === lastSyncedGuidelinesRef.current) return;
+    lastSyncedGuidelinesRef.current = val;
+    onUpdate(scene.id, { generationGuidelines: val });
+  };
+  useEffect(() => () => {
+    if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
+  }, []);
   const [localSceneStyle, setLocalSceneStyle] = useState<StylePreference>(scene.sceneStylePreference || "auto");
   const [localAiModel, setLocalAiModel] = useState(scene.promptAiModel || "gemini-3.5-flash");
   const [localTargetTool, setLocalTargetTool] = useState(scene.promptTargetTool || "Nano Banana");
 
-  // Sync state when props shift to prevent stale states
+  // Sync manual edit fields from props:
+  // - When NOT editing: always sync live.
+  // - When editing AND the user has NOT touched that field (`local === baseline`): sync live so background AI
+  //   updates appear cleanly without ever getting overwritten on commit!
+  // - When editing AND the user HAS touched that field: preserve user's draft (conflict resolved on commit).
   React.useEffect(() => {
-    setLocalText(scene.text);
-    setLocalDescription(scene.description);
-    setLocalPrompt(scene.prompt);
-    setLocalGuidelines(scene.generationGuidelines || "");
+    if (!isManualEditingRef.current || localTextRef.current === editBaselineRef.current.text) {
+      editBaselineRef.current.text = scene.text;
+      localTextRef.current = scene.text;
+      setLocalText(scene.text);
+    }
+  }, [scene.id, scene.text]);
+
+  React.useEffect(() => {
+    if (!isManualEditingRef.current || localDescriptionRef.current === editBaselineRef.current.description) {
+      editBaselineRef.current.description = scene.description;
+      localDescriptionRef.current = scene.description;
+      setLocalDescription(scene.description);
+    }
+  }, [scene.id, scene.description]);
+
+  React.useEffect(() => {
+    if (!isManualEditingRef.current || localPromptRef.current === editBaselineRef.current.prompt) {
+      editBaselineRef.current.prompt = scene.prompt;
+      localPromptRef.current = scene.prompt;
+      setLocalPrompt(scene.prompt);
+    }
+  }, [scene.id, scene.prompt]);
+
+  // Independent sync effects for guidelines, style, model, and target tool
+  React.useEffect(() => {
+    const nextGuidelines = scene.generationGuidelines || "";
+    setLocalGuidelines(nextGuidelines);
+    lastSyncedGuidelinesRef.current = nextGuidelines;
+  }, [scene.id, scene.generationGuidelines]);
+
+  React.useEffect(() => {
     setLocalSceneStyle(scene.sceneStylePreference || "auto");
+  }, [scene.id, scene.sceneStylePreference]);
+
+  React.useEffect(() => {
     setLocalAiModel(scene.promptAiModel || "gemini-3.5-flash");
+  }, [scene.id, scene.promptAiModel]);
+
+  React.useEffect(() => {
     setLocalTargetTool(scene.promptTargetTool || "Nano Banana");
-  }, [
-    scene.text,
-    scene.description,
-    scene.prompt,
-    scene.generationGuidelines,
-    scene.sceneStylePreference,
-    scene.promptAiModel,
-    scene.promptTargetTool
-  ]);
+  }, [scene.id, scene.promptTargetTool]);
 
   // Determine model/algorithm used to generate prompt
   const getModelIndicator = () => {
@@ -362,13 +526,25 @@ function StoryboardCardComponent({
   };
 
   const modelIndicator = getModelIndicator();
+  const [zoomedImageUrl, setZoomedImageUrl] = useState<string | null>(null);
+  const studioFlushRef = useRef<(() => VisualMarkerDraft | undefined) | null>(null);
 
-  // Scroll locking mechanism when the Studio is open + ESC key close listener
+  const handleCloseStudioWithFlush = () => {
+    const latestDraft = studioFlushRef.current?.();
+    onDismissStudioDraft?.(scene.id, latestDraft);
+    onCloseStudio?.();
+  };
+
+  // Scroll locking mechanism when the Studio is open + ESC key close listener (dismisses without approving, preserves unapplied attempts & yields to zoomed image overlay)
   React.useEffect(() => {
     if (isStudioOpen) {
       document.body.style.overflow = "hidden";
       const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
+        if (e.key === "Escape" && !zoomedImageUrl && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const latestDraft = studioFlushRef.current?.();
+          onDismissStudioDraft?.(scene.id, latestDraft);
           onCloseStudio?.();
         }
       };
@@ -380,7 +556,7 @@ function StoryboardCardComponent({
     } else {
       document.body.style.overflow = "";
     }
-  }, [isStudioOpen, onCloseStudio]);
+  }, [isStudioOpen, zoomedImageUrl, onCloseStudio, onDismissStudioDraft, scene.id]);
 
   const [selectedModel, setSelectedModel] = useState<"nano_banana" | "nano_banana_pro" | "nano_banana_2" | "chatgpt_dalle3">("nano_banana");
   const [isStudioGenerating, setIsStudioGenerating] = useState(false);
@@ -433,13 +609,10 @@ function StoryboardCardComponent({
     if (isStudioOpen) {
       setChatVisualInstructionImage(undefined);
 
-      // Modelos padrão pré-selecionados são os mesmos da cartela original
-      const targetPrompt = scene.promptAiModel || localAiModel;
-      if (targetPrompt && (enabledPromptModels.includes(targetPrompt) || targetPrompt.startsWith("ollama:"))) {
-        setSelectedPromptModel(targetPrompt);
-      } else if (enabledPromptModels.length > 0) {
-        setSelectedPromptModel(enabledPromptModels[0]);
-      }
+      // Modelo padrão de imagem acompanha o modelo da cartela; prompt inicia em "direct" (edição visual direta)
+      setSelectedPromptModel((prev) =>
+        prev === "direct" || enabledPromptModels.includes(prev) ? prev : "direct"
+      );
 
       const candidateImg = scene.selectedModel || localTargetTool;
       if (candidateImg && enabledImageModels.includes(candidateImg)) {
@@ -463,18 +636,20 @@ function StoryboardCardComponent({
       : (enabledImageModels[0] || "nano_banana"));
   });
 
-  const [selectedPromptModel, setSelectedPromptModel] = useState<string>(() => {
-    return scene.promptAiModel || (enabledPromptModels.includes(openAiModel || "") 
-      ? (openAiModel || "gpt-4o-mini") 
-      : (enabledPromptModels[0] || "gpt-4o-mini"));
-  });
+  const [selectedPromptModel, setSelectedPromptModel] = useState<string>("direct");
 
-  const [zoomedImageUrl, setZoomedImageUrl] = useState<string | null>(null);
+  const [optimisticChat, setOptimisticChat] = useState<{ targetUrl?: string; history: StudioChatMessage[] } | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   // Identify the active image version for per-image Conversational Studio chat memory
-  const activeImageVersion = (scene.imageVersions || []).find(v => v.url === scene.generatedImageUrl);
+  const activeImageVersion = (scene.imageVersions || []).find(v => isSameImage(v.url, scene.generatedImageUrl));
   const activeChatHistory: StudioChatMessage[] = (() => {
+    if (optimisticChat && (!optimisticChat.targetUrl || isSameImage(optimisticChat.targetUrl, scene.generatedImageUrl))) {
+      if (activeImageVersion && Array.isArray(activeImageVersion.chatHistory) && activeImageVersion.chatHistory.length >= optimisticChat.history.length) {
+        return activeImageVersion.chatHistory;
+      }
+      return optimisticChat.history;
+    }
     if (activeImageVersion) {
       if (Array.isArray(activeImageVersion.chatHistory)) {
         return activeImageVersion.chatHistory;
@@ -495,8 +670,8 @@ function StoryboardCardComponent({
   }, [enabledImageModels]);
 
   useEffect(() => {
-    if (!enabledPromptModels.includes(selectedPromptModel) && enabledPromptModels.length > 0) {
-      setSelectedPromptModel(enabledPromptModels[0]);
+    if (selectedPromptModel !== "direct" && !enabledPromptModels.includes(selectedPromptModel)) {
+      setSelectedPromptModel("direct");
     }
   }, [enabledPromptModels]);
 
@@ -509,12 +684,15 @@ function StoryboardCardComponent({
   useEffect(() => {
     if (zoomedImageUrl) {
       const handleZoomKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") {
+        if (e.key === "Escape" && !e.defaultPrevented) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
           setZoomedImageUrl(null);
         }
       };
-      window.addEventListener("keydown", handleZoomKeyDown);
-      return () => window.removeEventListener("keydown", handleZoomKeyDown);
+      // Capture phase ensures zoomed image overlay always closes before Studio AI or manual editing
+      window.addEventListener("keydown", handleZoomKeyDown, true);
+      return () => window.removeEventListener("keydown", handleZoomKeyDown, true);
     }
   }, [zoomedImageUrl]);
 
@@ -856,7 +1034,8 @@ ${userPromptText}`;
   // Select image option generated within the chat history thread
   const handleSelectChatImage = (msg: any) => {
     if (msg.imageUrl) {
-      const targetVersion = (scene.imageVersions || []).find(v => v.url === msg.imageUrl);
+      setOptimisticChat(null);
+      const targetVersion = (scene.imageVersions || []).find(v => isSameImage(v.url, msg.imageUrl));
       onUpdate(scene.id, {
         generatedImageUrl: msg.imageUrl,
         prompt: msg.promptUsed || scene.prompt,
@@ -890,11 +1069,30 @@ ${userPromptText}`;
     const currentHistory = [...initialHistory, userMsg];
     
     // Crucial: immediately save currentHistory to the active image version so it belongs strictly to this image
-    const updatedVersionsWithUser = (scene.imageVersions || []).map((v) => {
-      if (v.url === scene.generatedImageUrl) {
+    let updatedVersionsWithUser = (scene.imageVersions || []).map((v) => {
+      if (isSameImage(v.url, scene.generatedImageUrl)) {
         return { ...v, chatHistory: currentHistory };
       }
       return v;
+    });
+
+    if (scene.generatedImageUrl && !updatedVersionsWithUser.some(v => isSameImage(v.url, scene.generatedImageUrl))) {
+      const initialVersion = {
+        id: `version-${Date.now()}`,
+        url: scene.generatedImageUrl,
+        model: scene.selectedModel || scene.engineName || "Geração",
+        timestamp: new Date().toLocaleTimeString(),
+        prompt: scene.prompt,
+        description: scene.description,
+        engineName: scene.engineName || "Estúdio AI",
+        chatHistory: currentHistory
+      };
+      updatedVersionsWithUser = [initialVersion, ...updatedVersionsWithUser];
+    }
+
+    setOptimisticChat({
+      targetUrl: scene.generatedImageUrl,
+      history: currentHistory
     });
 
     onUpdate(scene.id, {
@@ -929,16 +1127,23 @@ ${userPromptText}`;
     let latestChatImageUrl = scene.generatedImageUrl;
 
     try {
-      const isUsingOpenAi = (useOpenAiForPrompts || selectedPromptModel.includes("gpt") || selectedPromptModel.includes("openai") || selectedPromptModel.startsWith("o1") || selectedPromptModel.startsWith("o3")) && !!openAiKey;
+      const chatRouting = resolvePromptModelRouting({
+        scenePromptModel: selectedPromptModel,
+        useOpenAiForPrompts,
+        defaultOpenAiModel: openAiModel,
+        defaultGeminiModel: "gemini-2.5-flash",
+        hasOpenAiKey: Boolean(openAiKey),
+      });
+      const isUsingOpenAi = chatRouting.provider === "openai";
       const editResponse = await fetch("/api/storyboard/chat-edit", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
-          ...(openAiKey ? {
-            "x-use-openai": isUsingOpenAi ? "true" : "false",
-            "x-openai-key": openAiKey,
-            "x-openai-model": selectedPromptModel.startsWith("gpt-") || selectedPromptModel.startsWith("o") ? selectedPromptModel : (openAiModel || "gpt-4o-mini")
+          ...(isUsingOpenAi ? {
+            "x-use-openai": "true",
+            ...(openAiKey ? { "x-openai-key": openAiKey } : {}),
+            "x-openai-model": chatRouting.model
           } : {})
         },
         body: JSON.stringify({
@@ -952,47 +1157,66 @@ ${userPromptText}`;
           currentImageUrl: latestChatImageUrl,
           customApiKey,
           connectedScenes: otherConnectedScenes,
-          model: selectedPromptModel
+          model: isUsingOpenAi ? `openai:${chatRouting.model}` : chatRouting.model
         })
       });
 
       if (!editResponse.ok) {
-        const errorData = await editResponse.json();
-        throw new Error(errorData.error || "Falha ao processar comandos no bate-papo.");
+        let errDetail = "Falha ao processar comandos no bate-papo.";
+        try {
+          const errorData = await editResponse.json();
+          if (errorData.error) errDetail = errorData.error;
+        } catch (_) {}
+        throw new Error(errDetail);
       }
 
       const editResult = await editResponse.json();
 
-      const imgResponse = await fetch("/api/storyboard/generate-image", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
-          ...(openAiKey ? {
-            "x-openai-key": openAiKey,
-            "x-openai-dalle-model": openAiDalleModel || "gpt-image-2"
-          } : {})
-        },
-        body: JSON.stringify({
-          prompt: editResult.newPrompt,
-          model: selectedChatModel,
-          visualInstructionImage: chatVisualInstructionImage || scene.visualInstructionImage,
-          customApiKey
-        })
-      });
+      let imgResult: any = null;
+      let imgErrDetail: string | null = null;
+      try {
+        const imgResponse = await fetch("/api/storyboard/generate-image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
+            ...(openAiKey ? {
+              "x-openai-key": openAiKey,
+              "x-openai-dalle-model": openAiDalleModel || "gpt-image-2"
+            } : {})
+          },
+          body: JSON.stringify({
+            prompt: editResult.newPrompt,
+            model: selectedChatModel,
+            visualInstructionImage: chatVisualInstructionImage || scene.visualInstructionImage,
+            customApiKey
+          })
+        });
 
-      if (!imgResponse.ok) {
-        throw new Error("Suas diretrizes visuais foram salvas, mas o motor de renderização da imagem falhou ou excedeu a cota.");
+        if (!imgResponse.ok) {
+          try {
+            const imgErrorData = await imgResponse.json();
+            imgErrDetail = imgErrorData.error || "Motor de renderização da imagem indisponível ou cota excedida.";
+          } catch (_) {
+            imgErrDetail = "Motor de renderização da imagem indisponível ou cota excedida.";
+          }
+        } else {
+          imgResult = await imgResponse.json();
+        }
+      } catch (imgNetworkErr: any) {
+        imgErrDetail = imgNetworkErr.message || "Erro de conexão ao renderizar imagem.";
       }
 
-      const imgResult = await imgResponse.json();
+      const assistantText = imgErrDetail
+        ? `${editResult.assistantText || ""}\n\n⚠️ *Aviso de Renderização:* O prompt foi refinado com sucesso, mas a renderização da imagem retornou uma advertência: ${imgErrDetail}`
+        : editResult.assistantText;
 
       const assistantMsg = {
         id: `msg-assistant-${Date.now()}`,
         role: "assistant" as const,
-        text: editResult.assistantText,
+        text: assistantText,
         reasoning: editResult.reasoning,
-        imageUrl: imgResult.imageUrl,
+        imageUrl: imgResult?.imageUrl || undefined,
         model: selectedChatModel,
         promptUsed: editResult.newPrompt,
         descriptionUsed: editResult.newDescription,
@@ -1002,7 +1226,7 @@ ${userPromptText}`;
 
       const finalHistory = [...currentHistory, assistantMsg];
 
-      const newVersion = imgResult.imageUrl ? {
+      const newVersion = imgResult?.imageUrl ? {
         id: `version-${Date.now()}`,
         url: imgResult.imageUrl,
         model: selectedChatModel,
@@ -1015,7 +1239,7 @@ ${userPromptText}`;
 
       // Update current active version's chatHistory and append new version
       let updatedVersions = (scene.imageVersions || []).map((v) => {
-        if (v.url === scene.generatedImageUrl) {
+        if (isSameImage(v.url, scene.generatedImageUrl)) {
           return { ...v, chatHistory: finalHistory };
         }
         return v;
@@ -1026,16 +1250,20 @@ ${userPromptText}`;
       }
 
       setChatVisualInstructionImage(undefined);
+      setOptimisticChat({
+        targetUrl: imgResult?.imageUrl || scene.generatedImageUrl,
+        history: finalHistory
+      });
 
       onUpdate(scene.id, {
         chatHistory: finalHistory,
-        generatedImageUrl: imgResult.imageUrl || scene.generatedImageUrl,
+        generatedImageUrl: imgResult?.imageUrl || scene.generatedImageUrl,
         prompt: editResult.newPrompt || scene.prompt,
         description: editResult.newDescription || scene.description,
         selectedModel: selectedChatModel as any,
         imageVersions: updatedVersions,
         renderStatus: "completed",
-        renderError: undefined,
+        renderError: imgErrDetail || undefined,
         disableImageStatus: false,
         disablePromptStatus: false,
         isPromptModified: true
@@ -1049,70 +1277,224 @@ ${userPromptText}`;
         text: `⚠️ Desculpe, não consegui processar esta solicitação. Motivo: ${err.message || "Erro de rede"}. Por favor, tente novamente em instantes.`,
         timestamp: new Date().toLocaleTimeString()
       };
+      const errorHistory = [...currentHistory, assistantErrorMsg];
+
+      let updatedVersionsWithError = (scene.imageVersions || []).map((v) => {
+        if (isSameImage(v.url, scene.generatedImageUrl)) {
+          return { ...v, chatHistory: errorHistory };
+        }
+        return v;
+      });
+
+      if (scene.generatedImageUrl && !updatedVersionsWithError.some(v => isSameImage(v.url, scene.generatedImageUrl))) {
+        const initialVersion = {
+          id: `version-${Date.now()}`,
+          url: scene.generatedImageUrl,
+          model: scene.selectedModel || scene.engineName || "Geração",
+          timestamp: new Date().toLocaleTimeString(),
+          prompt: scene.prompt,
+          description: scene.description,
+          engineName: scene.engineName || "Estúdio AI",
+          chatHistory: errorHistory
+        };
+        updatedVersionsWithError = [initialVersion, ...updatedVersionsWithError];
+      }
+
+      setOptimisticChat({
+        targetUrl: scene.generatedImageUrl,
+        history: errorHistory
+      });
+
       onUpdate(scene.id, {
-        chatHistory: [...currentHistory, assistantErrorMsg]
+        chatHistory: errorHistory,
+        imageVersions: updatedVersionsWithError.length > 0 ? updatedVersionsWithError : scene.imageVersions
       });
     } finally {
       setIsChatGenerating(false);
     }
   };
 
+  const handleOpenManualEdit = () => {
+    const baseline: ManualEditDraft = {
+      text: scene.text,
+      description: scene.description,
+      prompt: scene.prompt,
+    };
+    editBaselineRef.current = baseline;
+    localTextRef.current = scene.text;
+    localDescriptionRef.current = scene.description;
+    localPromptRef.current = scene.prompt;
+    setLocalText(scene.text);
+    setLocalDescription(scene.description);
+    setLocalPrompt(scene.prompt);
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    lastNarrationCursorRef.current = null;
+    isManualEditingRef.current = true;
+    setIsManualEditing(true);
+    setTimeout(() => {
+      narrationRef.current?.focus();
+    }, 0);
+  };
+
   const handleSaveManualEdit = () => {
-    onUpdate(scene.id, {
-      text: localText,
-      description: localDescription,
-      prompt: localPrompt,
-      generationGuidelines: localGuidelines,
-      sceneStylePreference: localSceneStyle,
-      promptAiModel: localAiModel,
-      promptTargetTool: localTargetTool,
-      disablePromptStatus: false
-    });
+    if (!isManualEditingRef.current) return;
+    const { patch, conflicts } = reconcileManualEditSession(
+      editBaselineRef.current,
+      scene,
+      {
+        text: localTextRef.current,
+        description: localDescriptionRef.current,
+        prompt: localPromptRef.current,
+      }
+    );
+
+    if (conflicts.length > 0) {
+      // Do NOT silently overwrite either user text or background AI text — let user choose
+      const initialChoices: Partial<Record<ManualEditField, ConflictResolutionChoice>> = {};
+      conflicts.forEach((c) => {
+        initialChoices[c.field] = "user";
+      });
+      setEditConflicts(conflicts);
+      setEditConflictChoices(initialChoices);
+      return;
+    }
+
+    isManualEditingRef.current = false;
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    if (patch) {
+      onUpdate(scene.id, patch);
+    }
+    setIsManualEditing(false);
+  };
+
+  const handleApplyConflictResolution = () => {
+    if (!isManualEditingRef.current) return;
+    const { patch } = reconcileManualEditSession(
+      editBaselineRef.current,
+      scene,
+      {
+        text: localTextRef.current,
+        description: localDescriptionRef.current,
+        prompt: localPromptRef.current,
+      }
+    );
+    const finalPatch = resolveEditSessionConflicts(patch, editConflicts, editConflictChoices, scene);
+    isManualEditingRef.current = false;
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    if (finalPatch) {
+      onUpdate(scene.id, finalPatch);
+    }
+    // Sync local refs to the resolved values
+    const nextText = finalPatch?.text !== undefined ? finalPatch.text : scene.text;
+    const nextDesc = finalPatch?.description !== undefined ? finalPatch.description : scene.description;
+    const nextPrompt = finalPatch?.prompt !== undefined ? finalPatch.prompt : scene.prompt;
+    localTextRef.current = nextText;
+    localDescriptionRef.current = nextDesc;
+    localPromptRef.current = nextPrompt;
+    setLocalText(nextText);
+    setLocalDescription(nextDesc);
+    setLocalPrompt(nextPrompt);
     setIsManualEditing(false);
   };
 
   const handleCancelManualEdit = () => {
+    if (!isManualEditingRef.current) return;
+    isManualEditingRef.current = false;
+    // Revert ONLY the manual edit session fields (narration, description, prompt);
+    // never alter independent controls (guidelines, style, models, target tool).
+    editBaselineRef.current = { text: scene.text, description: scene.description, prompt: scene.prompt };
+    localTextRef.current = scene.text;
+    localDescriptionRef.current = scene.description;
+    localPromptRef.current = scene.prompt;
     setLocalText(scene.text);
     setLocalDescription(scene.description);
     setLocalPrompt(scene.prompt);
-    setLocalGuidelines(scene.generationGuidelines || "");
-    setLocalSceneStyle(scene.sceneStylePreference || "auto");
-    setLocalAiModel(scene.promptAiModel || "gemini-3.5-flash");
-    setLocalTargetTool(scene.promptTargetTool || "Nano Banana");
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    lastNarrationCursorRef.current = null;
     setIsManualEditing(false);
   };
 
+  // Manual edit session listeners: click anywhere outside editable controls commits once; Escape cancels without Undo
+  useEffect(() => {
+    if (!isManualEditing) return;
+
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      const hasHigherModal = Boolean(isStudioOpen || zoomedImageUrl || hasOpenTopModal(document));
+      if (
+        shouldCommitOnOutsidePointerDown({
+          isManualEditing: isManualEditingRef.current,
+          hasHigherModal,
+          hasPendingConflict: editConflicts.length > 0,
+          sessionElement: editSessionRef.current,
+          target: e.target,
+        })
+      ) {
+        handleSaveManualEdit();
+      }
+    };
+
+    const handleSessionEscape = (e: KeyboardEvent) => {
+      if (
+        shouldCancelEditOnEscape({
+          key: e.key,
+          defaultPrevented: e.defaultPrevented,
+          isManualEditing: isManualEditingRef.current,
+          isStudioOpen,
+          hasZoomedImage: Boolean(zoomedImageUrl),
+          hasOpenModalInDom: hasOpenTopModal(document),
+        })
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCancelManualEdit();
+      }
+    };
+
+    document.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    window.addEventListener("keydown", handleSessionEscape);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      window.removeEventListener("keydown", handleSessionEscape);
+    };
+  }, [isManualEditing, editConflicts.length, isStudioOpen, zoomedImageUrl, scene.id, scene.text, scene.description, scene.prompt, scene.disablePromptStatus]);
+
   const handleSplitClick = () => {
     const textarea = narrationRef.current;
-    if (!textarea) return;
+    const cursorPos =
+      textarea && typeof textarea.selectionStart === "number"
+        ? textarea.selectionStart
+        : lastNarrationCursorRef.current;
 
-    const start = textarea.selectionStart;
-    const textLength = localText.length;
+    const { part1, part2 } = computeSplitNarrationParts(localTextRef.current, cursorPos);
+    // Only pass fields the user actually changed in this session so live AI updates to untouched fields are preserved
+    const draftEdits: SplitDraftEdits = {
+      ...(localDescriptionRef.current !== editBaselineRef.current.description ? { description: localDescriptionRef.current } : {}),
+      ...(localPromptRef.current !== editBaselineRef.current.prompt ? { prompt: localPromptRef.current } : {}),
+    };
 
-    let part1 = "";
-    let part2 = "";
+    isManualEditingRef.current = false;
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    setIsManualEditing(false);
+    onSplit(index, part1, part2, draftEdits);
+  };
 
-    if (start > 0 && start < textLength) {
-      // Split at the cursor coordinates
-      part1 = localText.substring(0, start).trim();
-      part2 = localText.substring(start).trim();
-    } else {
-      // Split approximately in half down the nearest space
-      const middle = Math.floor(textLength / 2);
-      const spaceIndex = localText.indexOf(" ", middle);
-      if (spaceIndex !== -1) {
-        part1 = localText.substring(0, spaceIndex).trim();
-        part2 = localText.substring(spaceIndex).trim();
-      } else {
-        part1 = localText.substring(0, middle).trim();
-        part2 = localText.substring(middle).trim();
-      }
-    }
-
-    if (!part1) part1 = "Segmento de Narração A";
-    if (!part2) part2 = "Segmento de Narração B";
-
-    onSplit(index, part1, part2);
+  const handleMergeClick = () => {
+    // Only override fields the user actually changed in this session
+    const draftEdits: MergeDraftEdits = {
+      ...(localTextRef.current !== editBaselineRef.current.text ? { text: localTextRef.current } : {}),
+      ...(localDescriptionRef.current !== editBaselineRef.current.description ? { description: localDescriptionRef.current } : {}),
+      ...(localPromptRef.current !== editBaselineRef.current.prompt ? { prompt: localPromptRef.current } : {}),
+    };
+    isManualEditingRef.current = false;
+    setEditConflicts([]);
+    setEditConflictChoices({});
+    setIsManualEditing(false);
+    onMerge(index, draftEdits);
   };
 
   // Determine what style cue to display visually
@@ -1288,33 +1670,36 @@ ${userPromptText}`;
             isDragging ? "border-2 border-dashed border-[#D4AF37] bg-[#D4AF37]/10" : ""
           }`}
         >
-          {/* 16:9 Pure Unobstructed Image Viewport */}
+          {/* 16:9 Pure Unobstructed Image Viewport — clicking opens Estúdio AI directly; separate icon opens fullscreen lightbox */}
           <div 
-            onClick={() => activeImageUrl && setZoomedImageUrl(activeImageUrl)}
-            className={`relative w-full aspect-[16/9] bg-black flex items-center justify-center overflow-hidden group ${activeImageUrl ? "cursor-pointer" : ""}`}
-            title={activeImageUrl ? "Clique para ampliar a ilustração em tela cheia" : undefined}
+            data-card-image-viewport="true"
+            onClick={() => handleOpenStudio()}
+            className="relative w-full aspect-[16/9] bg-black flex items-center justify-center overflow-hidden group cursor-pointer"
+            title={activeImageUrl ? "Clique para abrir no Estúdio AI" : "Clique para abrir no Estúdio AI"}
           >
 
             {activeImageUrl ? (
-              <img 
-                src={activeImageUrl} 
-                alt={`Widescreen render scene #${sceneNumText}`} 
-                className="w-full h-full object-cover relative z-0 animate-fadeIn"
-                loading="lazy"
-                decoding="async"
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  const target = e.currentTarget;
-                  const retries = parseInt(target.getAttribute("data-retries") || "0");
-                  if (retries < 3) {
-                    target.setAttribute("data-retries", String(retries + 1));
-                    // Smoothly append retry parameter without setting src = "" to avoid black frame flashes
-                    const cleanUrl = target.src.replace(/(\?|&)retry=\d+/, "");
-                    const separator = cleanUrl.includes("?") ? "&" : "?";
-                    target.src = `${cleanUrl}${separator}retry=${Date.now()}`;
-                  }
-                }}
-              />
+              <>
+                <ResilientImage
+                  url={activeImageUrl}
+                  alt={`Widescreen render scene #${sceneNumText}`}
+                  className="w-full h-full object-cover relative z-0 animate-fadeIn"
+                  loading="lazy"
+                />
+                <button
+                  type="button"
+                  data-card-fullscreen-zoom="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setZoomedImageUrl(activeImageUrl);
+                  }}
+                  className="absolute top-2.5 left-2.5 z-20 p-1.5 rounded bg-black/75 hover:bg-[#D4AF37] text-zinc-200 hover:text-black border border-zinc-700/80 hover:border-[#D4AF37] backdrop-blur-sm opacity-80 group-hover:opacity-100 transition-all cursor-pointer shadow-lg"
+                  title="Ampliar imagem em tela cheia"
+                  aria-label="Ampliar imagem em tela cheia"
+                >
+                  <Maximize2 size={13} />
+                </button>
+              </>
             ) : scene.generatedImageUrl?.startsWith("idb://") ? (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#131313] text-[#D4AF37] z-10">
                 <Loader2 size={22} className="animate-spin mb-1.5 text-[#D4AF37]" />
@@ -1354,7 +1739,7 @@ ${userPromptText}`;
                       return m || "Google Nano Banana";
                     })()}
                   </span>
-                  {onCancelRender && (
+                  {onCancelRender && scene.renderStatus === "queued" && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1362,9 +1747,9 @@ ${userPromptText}`;
                         onCancelRender(scene.id);
                       }}
                       className="mt-3 px-2.5 py-1 text-[9px] uppercase tracking-wider font-mono font-bold bg-rose-950 hover:bg-rose-900 border border-rose-900/50 hover:border-rose-700 text-rose-300 rounded cursor-pointer pointer-events-auto transition-colors"
-                      title="Cancelar renderização e destravar cena"
+                      title="Remover esta cena da fila de renderização"
                     >
-                      Cancelar Geração
+                      Remover da Fila
                     </button>
                   )}
                 </div>
@@ -1378,13 +1763,14 @@ ${userPromptText}`;
                 onClick={(e) => e.stopPropagation()}
               >
                 {scene.imageVersions.map((v, vIdx) => {
-                  const isActive = v.url === scene.generatedImageUrl;
+                  const isActive = isSameImage(v.url, scene.generatedImageUrl);
                   const letter = v.letter || getLetterFromIndex(vIdx);
                   return (
                     <button
                       key={`${v.id || "version"}-${vIdx}`}
                       type="button"
                       onClick={() => {
+                        setOptimisticChat(null);
                         onUpdate(scene.id, {
                           generatedImageUrl: v.url,
                           selectedModel: v.model as any,
@@ -1403,13 +1789,9 @@ ${userPromptText}`;
                       title={`Versão ${letter} (${v.timestamp || ""})${v.model ? ` - ${v.model}` : ""}`}
                     >
                       {v.url ? (
-                        <img 
-                          src={v.url} 
+                        <VersionThumbnailImg 
+                          url={v.url} 
                           alt={`Versão ${letter}`} 
-                          className="w-full h-full object-cover" 
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
                         />
                       ) : (
                         <div className="w-full h-full bg-zinc-950 flex items-center justify-center text-[10px] text-zinc-500 font-mono">
@@ -1561,6 +1943,12 @@ ${userPromptText}`;
                 >
                   <Sparkles size={9} />
                   <span>Estúdio AI</span>
+                  {(isMarkerGenerating || scene.visualMarkerDraft?.candidate || (scene.visualMarkerDraft?.unappliedAttempts?.length || 0) > 0) && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${isMarkerGenerating ? "bg-[#D4AF37] animate-ping" : "bg-emerald-400"}`}
+                      title={isMarkerGenerating ? "Direção Visual gerando candidato..." : "Candidato da Direção Visual pronto para comparar"}
+                    />
+                  )}
                 </button>
 
                 <button
@@ -1611,30 +1999,44 @@ ${userPromptText}`;
 
         {/* Main Content Areas */}
         <div className="flex-1 p-5 flex flex-col gap-4 text-[#E0D8D0]">
-          
-          <div className="flex items-center justify-between border-b border-[#333] pb-2.5">
-            <div className="flex items-center gap-2">
+          {/* Manual Edit Session Scope: Narration, Visual Description, and Prompt (isolated from Guidelines/Style/Models) */}
+          <div
+            ref={editSessionRef}
+            data-edit-session={isManualEditing ? "active" : "idle"}
+            className={`flex flex-col gap-4 rounded transition-colors ${
+              isManualEditing ? "ring-1 ring-[#D4AF37]/30 bg-[#121212]/40 p-2 -m-2" : ""
+            }`}
+          >
+          <div className="flex items-center justify-between border-b border-[#333] pb-2.5 gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
               {isManualEditing ? (
                 <>
                   <button
                     type="button"
+                    data-edit-session-keep="true"
                     onClick={handleSaveManualEdit}
-                    className="px-2.5 py-1 bg-[#D4AF37] hover:bg-white text-black text-[10px] uppercase font-bold tracking-wider rounded transition flex items-center gap-1 shadow-sm cursor-pointer"
+                    className="px-2.5 py-1 bg-[#D4AF37]/15 hover:bg-[#D4AF37] text-[#D4AF37] hover:text-black border border-[#D4AF37]/45 text-[10px] uppercase font-bold tracking-wider rounded transition flex items-center gap-1 cursor-pointer"
+                    title="Confirmar alterações da sessão na cartela (ou clique fora da caixa de texto)"
                   >
-                    <Save size={10} /> Salvar
+                    <Check size={10} /> Concluir
                   </button>
                   <button
                     type="button"
+                    data-edit-session-keep="true"
                     onClick={handleCancelManualEdit}
-                    className="px-2.5 py-1 bg-[#333] hover:bg-zinc-800 text-slate-300 text-[10px] uppercase font-medium rounded transition cursor-pointer"
+                    className="px-2.5 py-1 bg-[#262626] hover:bg-zinc-800 border border-[#3a3a3a] text-slate-300 text-[10px] uppercase font-medium rounded transition cursor-pointer"
+                    title="Descartar alterações desta sessão (Esc)"
                   >
-                    Cancelar
+                    Cancelar (Esc)
                   </button>
+                  <span className="text-[9px] text-zinc-500 font-mono hidden sm:inline">
+                    Clique fora da caixa para confirmar na cartela · Esc cancela
+                  </span>
                 </>
               ) : (
                 <button
                   type="button"
-                  onClick={() => setIsManualEditing(true)}
+                  onClick={handleOpenManualEdit}
                   className="text-[10px] text-slate-400 hover:text-[#D4AF37] uppercase tracking-wider transition flex items-center gap-1 px-2.5 py-1 bg-[#222]/35 hover:bg-[#222] border border-[#333]/50 rounded cursor-pointer"
                 >
                   <Edit3 size={10} /> Editar
@@ -1667,6 +2069,80 @@ ${userPromptText}`;
           </div>
 
 
+          {/* Conflict resolution panel when both the user AND a background AI update modified the same field */}
+          {isManualEditing && editConflicts.length > 0 && (
+            <div
+              data-edit-session-keep="true"
+              className="bg-amber-950/50 border border-amber-500/60 rounded p-3 space-y-2.5 text-xs animate-fadeIn"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-amber-300 font-mono text-[10px] font-bold uppercase tracking-wider">
+                  <AlertTriangle size={13} />
+                  <span>Conflito de edição detectado (sua edição × atualização recebida da IA)</span>
+                </div>
+              </div>
+              <p className="text-[11px] text-amber-100/80 leading-snug">
+                Escolha abaixo qual versão manter para cada campo alterado simultaneamente. Nenhum texto foi perdido.
+              </p>
+              <div className="space-y-2">
+                {editConflicts.map((c) => {
+                  const chosen = editConflictChoices[c.field] || "user";
+                  return (
+                    <div key={c.field} className="bg-black/60 border border-amber-900/60 rounded p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[10px] font-mono uppercase tracking-wider text-[#D4AF37] font-bold">
+                          {c.label}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {(["user", "incoming", "combine"] as ConflictResolutionChoice[]).map((opt) => (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() => setEditConflictChoices((prev) => ({ ...prev, [c.field]: opt }))}
+                              className={`px-2 py-0.5 rounded text-[9px] font-mono uppercase font-bold border cursor-pointer transition-all ${
+                                chosen === opt
+                                  ? "bg-[#D4AF37] text-black border-[#D4AF37]"
+                                  : "bg-zinc-900 text-zinc-300 border-zinc-700 hover:border-zinc-500"
+                              }`}
+                            >
+                              {opt === "user" ? "Manter minha edição" : opt === "incoming" ? "Usar atualização da IA" : "Combinar ambos"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
+                        <div className="bg-[#0d0d0d] border border-zinc-800 rounded p-2">
+                          <span className="block text-[9px] font-mono uppercase text-sky-400 mb-1">Sua edição:</span>
+                          <p className="text-stone-200 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">{c.userValue || "(vazio)"}</p>
+                        </div>
+                        <div className="bg-[#0d0d0d] border border-zinc-800 rounded p-2">
+                          <span className="block text-[9px] font-mono uppercase text-emerald-400 mb-1">Atualização recebida (IA):</span>
+                          <p className="text-stone-200 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">{c.incomingValue || "(vazio)"}</p>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditConflicts([])}
+                  className="px-2.5 py-1 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-300 text-[10px] font-mono uppercase rounded cursor-pointer"
+                >
+                  Voltar à edição
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyConflictResolution}
+                  className="px-3 py-1 bg-[#D4AF37] hover:bg-white text-black text-[10px] font-mono uppercase font-bold rounded cursor-pointer flex items-center gap-1"
+                >
+                  <Check size={11} /> Aplicar resolução
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Container wrapper fixed height to constrain vertical expansion - 280px */}
           <div className="flex flex-col h-[280px] gap-4 shrink-0">
             {/* Narrative & Split row */}
@@ -1677,8 +2153,21 @@ ${userPromptText}`;
               {isManualEditing ? (
                 <textarea
                   ref={narrationRef}
+                  data-edit-session-keep="true"
                   value={localText}
-                  onChange={(e) => setLocalText(e.target.value)}
+                  onChange={(e) => {
+                    updateLocalText(e.target.value);
+                    lastNarrationCursorRef.current = e.target.selectionStart;
+                  }}
+                  onSelect={(e) => {
+                    lastNarrationCursorRef.current = e.currentTarget.selectionStart;
+                  }}
+                  onKeyUp={(e) => {
+                    lastNarrationCursorRef.current = e.currentTarget.selectionStart;
+                  }}
+                  onClick={(e) => {
+                    lastNarrationCursorRef.current = e.currentTarget.selectionStart;
+                  }}
                   placeholder="Digite a narração ou texto original da cena..."
                   className="w-full min-h-[40px] max-h-32 bg-[#0a0a0a] border border-[#333] rounded p-3 text-xs text-[#E0D8D0] focus:outline-[#D4AF37]/40 resize-y leading-relaxed placeholder:text-zinc-600 font-sans"
                 />
@@ -1692,6 +2181,8 @@ ${userPromptText}`;
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    data-edit-session-keep="true"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={handleSplitClick}
                     className="px-2.5 py-1 bg-[#222] hover:bg-[#D4AF37] hover:text-black text-[9px] uppercase tracking-wider rounded font-bold transition-all flex items-center gap-1 cursor-pointer border border-[#333]"
                     title="Dividir o roteiro na posição atual do cursor para inserir uma nova cena."
@@ -1703,7 +2194,9 @@ ${userPromptText}`;
                   {index < totalScenes - 1 && (
                     <button
                       type="button"
-                      onClick={() => onMerge(index)}
+                      data-edit-session-keep="true"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleMergeClick}
                       className="px-2.5 py-1 bg-[#222] hover:bg-[#D4AF37] hover:text-black text-[9px] uppercase tracking-wider rounded font-bold transition-all flex items-center gap-1 cursor-pointer border border-[#333]"
                       title="Fundir este bloco de narração com o bloco inferior."
                     >
@@ -1714,7 +2207,10 @@ ${userPromptText}`;
 
                   {/* Contextual Scene Numbering Toggle right next to Dividir and Mesclar */}
                   {onToggleConsecutiveNumbering && (
-                    <div className="flex items-center gap-1.5 bg-zinc-900 border border-[#333] px-2 py-0.5 rounded text-[9px] font-mono sm:ml-1">
+                    <div
+                      data-edit-session-keep="true"
+                      className="flex items-center gap-1.5 bg-zinc-900 border border-[#333] px-2 py-0.5 rounded text-[9px] font-mono sm:ml-1"
+                    >
                       <span className="text-zinc-400 uppercase text-[8px] font-bold">Numeração:</span>
                       <div className="flex items-center bg-black/60 p-0.5 rounded border border-[#222]">
                         <button
@@ -1761,8 +2257,9 @@ ${userPromptText}`;
                   </span>
                   {isManualEditing ? (
                     <textarea
+                      data-edit-session-keep="true"
                       value={localDescription}
-                      onChange={(e) => setLocalDescription(e.target.value)}
+                      onChange={(e) => updateLocalDescription(e.target.value)}
                       className="w-full flex-1 min-h-[60px] bg-[#050505] border border-[#333] rounded p-2 text-xs text-[#E0D8D0] focus:outline-none focus:border-[#D4AF37]/50 resize-y leading-relaxed"
                     />
                   ) : (
@@ -1801,7 +2298,15 @@ ${userPromptText}`;
                        !scene.description?.includes("Cena extraída da narração em áudio") && (
                         <button
                           type="button"
-                          onClick={() => onUpdate(scene.id, { prompt: "", description: "" })}
+                          data-edit-session-keep="true"
+                          onClick={() => {
+                            if (isManualEditingRef.current) {
+                              updateLocalPrompt("");
+                              updateLocalDescription("");
+                            } else {
+                              onUpdate(scene.id, { prompt: "", description: "" });
+                            }
+                          }}
                           className="p-1.5 text-rose-400 hover:text-white hover:bg-rose-950/30 border border-rose-900/40 hover:border-rose-800 rounded cursor-pointer transition-all shadow-md flex items-center justify-center"
                           title="Limpar prompt (Marcar como vazio para regeração em lote)"
                         >
@@ -1839,8 +2344,9 @@ ${userPromptText}`;
                   
                   {isManualEditing ? (
                     <textarea
+                      data-edit-session-keep="true"
                       value={localPrompt}
-                      onChange={(e) => setLocalPrompt(e.target.value)}
+                      onChange={(e) => updateLocalPrompt(e.target.value)}
                       className="w-full flex-1 min-h-[60px] bg-[#050505] border border-[#333] rounded p-2 text-[11px] text-stone-300 font-mono focus:outline-none focus:border-[#D4AF37]/50 resize-y leading-relaxed"
                     />
                   ) : (
@@ -1854,6 +2360,7 @@ ${userPromptText}`;
                 </div>
               </div>
             </div>
+          </div>
           </div>
 
           {/* New Generation Guidelines & Setup Area */}
@@ -1869,21 +2376,46 @@ ${userPromptText}`;
                 </span>
               </div>
               
+              {scene.globalGenerationGuidelines && scene.globalGenerationGuidelines.trim() && (
+                <div
+                  className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#101010] border border-[#D4AF37]/25 text-[10px] text-zinc-400"
+                  title={`Instrução global aplicada separadamente (a instrução individual desta cartela tem prioridade máxima): ${scene.globalGenerationGuidelines}`}
+                >
+                  <span className="truncate">
+                    <strong className="text-[#D4AF37]/80 font-mono uppercase text-[9px] mr-1">Global:</strong>
+                    {scene.globalGenerationGuidelines}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdate(scene.id, { globalGenerationGuidelines: undefined })}
+                    className="text-zinc-500 hover:text-rose-400 shrink-0 cursor-pointer px-1"
+                    title="Remover instrução global desta cartela (mantém a instrução individual)"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
+
               <div className="flex gap-2 items-stretch">
                 {/* Textarea covering full available width */}
                 <textarea
                   value={localGuidelines}
                   onChange={(e) => {
-                    setLocalGuidelines(e.target.value);
+                    const val = e.target.value;
+                    setLocalGuidelines(val);
+                    if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
+                    guidelinesSyncTimerRef.current = setTimeout(() => {
+                      commitGuidelines(val);
+                    }, 500);
                   }}
                   onBlur={(e) => {
-                    onUpdate(scene.id, { generationGuidelines: e.target.value });
+                    commitGuidelines(e.target.value);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.shiftKey) {
                       e.preventDefault();
                       if (!isRegenerating && !isQueued) {
-                        onUpdate(scene.id, { generationGuidelines: localGuidelines });
+                        commitGuidelines(localGuidelines);
                         onRegenerate(index);
                       }
                     }
@@ -1898,7 +2430,7 @@ ${userPromptText}`;
                   <button
                     type="button"
                     onClick={() => {
-                      onUpdate(scene.id, { generationGuidelines: localGuidelines });
+                      commitGuidelines(localGuidelines);
                       onRegenerate(index, false);
                     }}
                     disabled={isRegenerating || isQueued}
@@ -1923,7 +2455,7 @@ ${userPromptText}`;
                   <button
                     type="button"
                     onClick={() => {
-                      onUpdate(scene.id, { generationGuidelines: localGuidelines });
+                      commitGuidelines(localGuidelines);
                       onRegenerate(index, true);
                     }}
                     disabled={isRegenerating || isQueued}
@@ -2178,467 +2710,77 @@ ${userPromptText}`;
         </div>
       </div>
 
-      {/* NANO BANANA ART STUDIO INTERACTIVE CHAT MODAL */}
+      {/* UNIFIED ESTÚDIO AI MODAL (Image + Visual Markers + General Chat + References + Comparator) */}
       {isStudioOpen && createPortal(
         <div 
-          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/95 backdrop-blur-md animate-fadeIn"
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-2.5 sm:p-5 bg-black/95 backdrop-blur-md animate-fadeIn"
           role="dialog"
+          aria-label="Estúdio AI"
           onWheel={(e) => e.stopPropagation()}
         >
           <div 
-            className="bg-[#101010] border border-[#2b2b2b] rounded-lg shadow-2xl max-w-[1400px] w-full flex flex-col h-[88vh] max-h-[88vh] overflow-hidden text-[#E4DCD3]"
+            className="bg-[#101010] border border-[#2b2b2b] rounded-lg shadow-2xl max-w-[1440px] w-full flex flex-col h-[92vh] max-h-[92vh] overflow-hidden text-[#E4DCD3]"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-[#2b2b2b] px-6 py-4 bg-[#141414]">
-              <div className="flex items-center gap-2">
-                <MessageSquare size={16} className="text-[#D4AF37]" />
-                <div>
-                  <h3 className="text-sm font-bold tracking-widest uppercase text-white font-mono flex items-center gap-1.5">
-                    Estúdio AI Conversacional <span className="text-[10px] text-[#D4AF37] px-1 bg-[#D4AF37]/10 rounded border border-[#D4AF37]/20 font-bold">CHAT</span>
+            {/* Unified Modal Header (no mode tabs!) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2b2b2b] px-5 py-2.5 bg-[#141414] shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {isMarkerGenerating ? (
+                  <Loader2 size={16} className="text-[#D4AF37] animate-spin shrink-0" />
+                ) : (
+                  <Crosshair size={16} className="text-[#D4AF37] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold tracking-widest uppercase text-white font-mono flex items-center gap-2">
+                    <span>Estúdio AI</span>
+                    <span className="text-[9.5px] text-[#D4AF37] px-1.5 py-0.5 bg-[#D4AF37]/10 rounded border border-[#D4AF37]/25 font-bold">
+                      Cena #{sceneNumText} ({index + 1}/{totalScenes})
+                    </span>
                   </h3>
-                  <p className="text-[9px] font-mono text-zinc-500 uppercase tracking-widest">
-                    Cena #{sceneNumText} ({index + 1}/{totalScenes}) • Memória e Raciocínio Ativo
+                  <p className="text-[9px] font-mono text-zinc-500 uppercase tracking-wider truncate">
+                    Direção Visual + Chat Geral + Referências · Candidatos só aplicam via “✓ Usar na Cena”
                   </p>
                 </div>
               </div>
               
               <button 
                 type="button"
-                onClick={() => onCloseStudio?.()}
-                className="p-1 px-2.5 text-zinc-400 hover:text-white transition cursor-pointer text-[10px] uppercase tracking-widest font-mono border border-zinc-800 hover:border-zinc-500 rounded bg-[#1c1c1c]"
-                title="Fechar estúdio de chat"
+                onClick={handleCloseStudioWithFlush}
+                className="min-h-8 px-3 py-1.5 text-zinc-400 hover:text-white transition cursor-pointer text-xs uppercase tracking-widest font-mono border border-zinc-800 hover:border-zinc-500 rounded bg-[#1c1c1c]"
+                title="Fechar estúdio (confirma textos pendentes no rascunho)"
               >
                 Fechar ×
               </button>
             </div>
 
-            {/* Split Screen Workspace */}
-            <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0">
-              
-              {/* Left Column: Chat Conversation Thread */}
-              <div className="flex-1 flex flex-col h-full border-r border-[#222] bg-[#0c0c0c] min-h-0">
-                
-                {/* Scrollable Chat Feed */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 min-h-0">
-                  {(() => {
-                    const savedMessages = (activeChatHistory || []).filter((msg: any) => msg.id !== "welcome" && msg.id !== "initial-base-anchor");
-
-                    const startingAnchor = (scene.generatedImageUrl && !savedMessages.some((m: any) => m.imageUrl === scene.generatedImageUrl)) ? [{
-                      id: "initial-base-anchor",
-                      role: "assistant" as const,
-                      text: "",
-                      imageUrl: scene.generatedImageUrl,
-                      model: activeImageVersion?.model || scene.selectedModel || scene.engineName,
-                      timestamp: activeImageVersion?.timestamp || "Quadro Base",
-                      isInitialAnchor: true
-                    }] : [];
-
-                    const chatMessages = [...startingAnchor, ...savedMessages];
-
-                    if (chatMessages.length === 0) {
-                      return (
-                        <div className="flex-1 flex flex-col items-center justify-center text-center p-8 text-zinc-600 space-y-2 select-none h-full my-auto">
-                          <MessageSquare size={32} className="opacity-25 text-[#D4AF37]" />
-                          <p className="text-xs font-mono text-zinc-400 font-bold uppercase tracking-wider">Estúdio AI Conversacional</p>
-                          <p className="text-[11px] text-zinc-500 max-w-sm leading-relaxed font-sans">
-                            Descreva abaixo as instruções visuais ou mudanças que deseja para esta cena (iluminação, estilo, elementos ou clima).
-                          </p>
-                        </div>
-                      );
-                    }
-
-                    return chatMessages.map((msg: any, msgIdx: number) => (
-                    <div 
-                      key={`${msg.id || "msg"}-${msgIdx}`} 
-                      className={`flex flex-col max-w-[85%] ${
-                        msg.role === "user" ? "ml-auto items-end" : "mr-auto items-start"
-                      }`}
-                    >
-                      {/* Speaker title and timestamp */}
-                      <span className="text-[8px] uppercase tracking-wider text-zinc-500 font-mono mb-1">
-                        {msg.isInitialAnchor ? "Quadro de Partida da Cena" : (msg.role === "user" ? "Você" : "Diretor Artístico AI")} • {msg.timestamp}
-                      </span>
-
-                      {/* Message Bubble */}
-                      <div 
-                        className={`rounded-lg p-3 text-xs leading-relaxed ${
-                          msg.role === "user" 
-                            ? "bg-[#D4AF37]/10 text-[#E0D8D0] border border-[#D4AF37]/30" 
-                            : "bg-[#161616] text-[#E0D8D0] border border-[#2b2b2b]"
-                        }`}
-                      >
-                        {msg.text ? <p className="whitespace-pre-line select-text">{msg.text}</p> : null}
-
-                        {/* Visual Reasoning Block */}
-                        {msg.role === "assistant" && msg.reasoning && (
-                          <div className="mt-2.5 pt-2 border-t border-zinc-800/85 text-[10px] text-zinc-400 space-y-1">
-                            <span className="text-[9px] font-mono tracking-wider uppercase text-[#D4AF37] flex items-center gap-1 font-bold">
-                              <Cpu size={10} />
-                              Raciocínio & Memória do Diretor:
-                            </span>
-                            <p className="font-mono italic text-[9px] leading-relaxed bg-[#0a0a0a]/50 p-2 rounded border border-zinc-900 select-text">
-                              {msg.reasoning}
-                            </p>
-                          </div>
-                        )}
-
-                        {/* candidate image render inside chat bubble */}
-                        {msg.imageUrl && (
-                          <div className="mt-3.5 space-y-2">
-                            <div 
-                              onClick={() => setZoomedImageUrl(msg.imageUrl)}
-                              className="relative aspect-[16/9] w-full max-w-md rounded overflow-hidden border border-zinc-800 group/chatimg bg-black shadow-inner cursor-pointer"
-                              title="Clique para ampliar a imagem"
-                            >
-                              <img 
-                                src={msg.imageUrl} 
-                                alt="Candidato a imagem da cena" 
-                                className="w-full h-full object-cover"
-                                referrerPolicy="no-referrer"
-                              />
-                              {msg.imageUrl.startsWith("data:image/svg+xml") && (
-                                <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 border-t border-amber-500/20 p-2 text-[9px] text-amber-200 flex items-start gap-1.5 backdrop-blur-sm z-10 text-left">
-                                  <AlertTriangle size={12} className="text-[#D4AF37] shrink-0 mt-0.5" />
-                                  <span className="leading-snug">
-                                    <strong>Esboço Standby:</strong> IA real offline ou sem cota. O motivo e diretrizes estão descritos no próprio card.
-                                  </span>
-                                </div>
-                              )}
-                              <div className="absolute top-2 right-2 flex gap-1">
-                                <a 
-                                  href={msg.imageUrl} 
-                                  target="_blank" 
-                                  rel="noreferrer" 
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="p-1 bg-black/85 text-white rounded hover:bg-black transition text-[9px]"
-                                  title="Abrir em nova aba"
-                                >
-                                  <ExternalLink size={10} />
-                                </a>
-                              </div>
-                              {!msg.imageUrl.startsWith("data:image/svg+xml") && (
-                                <div className="absolute bottom-2 left-2 bg-black/80 px-2 py-0.5 rounded text-[8px] font-mono text-zinc-300 border border-zinc-800 shadow">
-                                  {(() => {
-                                    const m = msg.model || activeImageVersion?.model || scene.selectedModel || scene.engineName;
-                                    if (!m) return "IA";
-                                    const { badge, display } = formatModelDisplayLabel(m, openAiDalleModel);
-                                    return `${badge} ${display}`;
-                                  })()}
-                                </div>
-                              )}
-                            </div>
-
-                            {/* Select Image Button */}
-                            <button
-                              type="button"
-                              onClick={() => handleSelectChatImage(msg)}
-                              className={`w-full py-1.5 text-[9px] font-mono uppercase font-bold rounded flex items-center justify-center gap-1.5 transition-all ${
-                                scene.generatedImageUrl === msg.imageUrl
-                                  ? "bg-emerald-950/45 text-emerald-400 border border-emerald-800 cursor-default"
-                                  : "bg-[#D4AF37] text-black hover:bg-white cursor-pointer"
-                              }`}
-                            >
-                              <Check size={10} />
-                              <span>
-                                {scene.generatedImageUrl === msg.imageUrl
-                                  ? "Imagem ativa na cena"
-                                  : "✓ Usar esta Imagem na Cena"}
-                              </span>
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ));
-                })()}
-
-                  {isChatGenerating && (
-                    <div className="flex flex-col items-start max-w-[85%] mr-auto animate-pulse">
-                      <span className="text-[8px] uppercase tracking-wider text-zinc-500 font-mono mb-1">
-                        Diretor Artístico AI • Pensando...
-                      </span>
-                      <div className="bg-[#161616] border border-[#2b2b2b] rounded-lg p-4 text-xs text-zinc-400 space-y-2">
-                        <div className="flex items-center gap-2 text-[#D4AF37]">
-                          <Loader2 size={12} className="animate-spin" />
-                          <span>Analisando solicitação e modificando prompt...</span>
-                        </div>
-                        <div className="h-2 w-48 bg-zinc-850 rounded animate-pulse"></div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Auto scroll anchor */}
-                  <div ref={chatEndRef} />
-                </div>
-
-                {/* Chat Input Dock Area */}
-                <form 
-                  onSubmit={handleSendChatMessage}
-                  className="p-4 border-t border-[#222] bg-[#121212] space-y-3 shrink-0"
-                >
-                  <div className="flex flex-col gap-2 border-b border-zinc-800/60 pb-2">
-                    {/* Selector 1: Prompt / Chat Text Models */}
-                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                      <span className="text-[8px] font-mono text-[#D4AF37] uppercase font-bold shrink-0">1. IA de Conversa (Prompt):</span>
-                      <div className="flex items-center gap-1 bg-black p-1 rounded border border-zinc-800 flex-wrap max-w-full overflow-hidden">
-                        {enabledPromptModels.map((m) => {
-                          const { badge, display } = formatModelDisplayLabel(m, openAiModel);
-                          const lower = m.toLowerCase();
-                          const isOpenAi = lower.startsWith("gpt-") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("openai:");
-                          if (isOpenAi && !openAiKey) return null;
-
-                          const isSelected = selectedPromptModel === m;
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => setSelectedPromptModel(m)}
-                              className={`px-2 py-0.5 text-[9px] font-mono rounded transition-all cursor-pointer flex items-center gap-1 border select-none ${
-                                isSelected
-                                  ? "bg-[#D4AF37] text-black font-bold border-[#D4AF37] shadow-sm"
-                                  : "bg-zinc-900/80 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
-                              }`}
-                              title={m}
-                            >
-                              <span className="opacity-90 shrink-0">{badge}</span>
-                              <span className="truncate max-w-[140px]">({display})</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Selector 2: Image Models */}
-                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                      <span className="text-[8px] font-mono text-emerald-400 uppercase font-bold shrink-0">2. IA de Renderização (Imagem):</span>
-                      <div className="flex items-center gap-1 bg-black p-1 rounded border border-zinc-800 flex-wrap max-w-full overflow-hidden">
-                        {enabledImageModels.map((m) => {
-                          const { badge, display } = formatModelDisplayLabel(m, openAiDalleModel);
-                          const lower = m.toLowerCase();
-                          const isOpenAiModel = lower.startsWith("openai:") || lower.startsWith("gpt-image") || lower.startsWith("dall-e") || lower === "chatgpt_dalle3";
-                          if (isOpenAiModel && !openAiKey) return null;
-
-                          const isSelected = selectedChatModel === m;
-
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => setSelectedChatModel(m)}
-                              className={`px-2 py-0.5 text-[9px] font-mono rounded transition-all cursor-pointer flex items-center gap-1 border select-none ${
-                                isSelected
-                                  ? "bg-emerald-500 text-black font-bold border-emerald-400 shadow-sm"
-                                  : "bg-zinc-900/80 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
-                              }`}
-                              title={m}
-                            >
-                              <span className="opacity-90 shrink-0">{badge}</span>
-                              <span className="truncate max-w-[140px]">({display})</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-start gap-2">
-                    {/* Compact Visual Instruction Droplet on the Left */}
-                    <div 
-                      onDragOver={(e) => { e.preventDefault(); setIsDraggingModalVisualInstruction(true); }}
-                      onDragLeave={() => setIsDraggingModalVisualInstruction(false)}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setIsDraggingModalVisualInstruction(false);
-                        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                          processChatVisualInstructionFile(e.dataTransfer.files[0]);
-                        }
-                      }}
-                      onClick={() => modalVisualInstructionInputRef.current?.click()}
-                      className={`w-10 h-[72px] shrink-0 border-2 border-dashed rounded flex items-center justify-center cursor-pointer relative overflow-hidden transition-all ${
-                        isDraggingModalVisualInstruction
-                          ? "border-[#D4AF37] bg-[#D4AF37]/10"
-                          : chatVisualInstructionImage
-                          ? "border-zinc-800 bg-[#0c0c0c]"
-                          : "border-zinc-805 bg-black/40 hover:border-zinc-700 hover:bg-black/80"
-                      }`}
-                      title="Anexar imagem de referência/instrução visual exclusiva para esta interação no chat"
-                    >
-                      <input 
-                        ref={modalVisualInstructionInputRef}
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          if (e.target.files && e.target.files.length > 0) {
-                            processChatVisualInstructionFile(e.target.files[0]);
-                          }
-                        }}
-                      />
-
-                      {chatVisualInstructionImage ? (
-                        <div className="absolute inset-0 group flex items-center justify-center">
-                          <img 
-                            src={chatVisualInstructionImage} 
-                            alt="Instrução Visual do Chat" 
-                            className="w-full h-full object-cover"
-                            referrerPolicy="no-referrer"
-                          />
-                          <div className="absolute inset-0 bg-black/85 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleClearChatVisualInstruction(e);
-                              }}
-                              className="p-0.5 rounded bg-rose-950 hover:bg-rose-900 text-rose-300 border border-rose-800 transition-colors"
-                              title="Remover referência do chat"
-                            >
-                              <X size={10} />
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="text-zinc-500 hover:text-zinc-300 flex items-center justify-center">
-                          <Upload size={14} />
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Chat 3-line Textarea Field */}
-                    <textarea
-                      rows={3}
-                      value={chatInputText}
-                      onChange={(e) => setChatInputText(e.target.value)}
-                      onFocus={() => setIsChatInputFocused(true)}
-                      onBlur={() => setIsChatInputFocused(false)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          if (!isChatGenerating && chatInputText.trim()) {
-                            handleSendChatMessage(e as any);
-                          }
-                        }
-                      }}
-                      disabled={isChatGenerating}
-                      className="flex-1 bg-black border border-zinc-800 rounded px-3 py-2 text-xs text-white focus:outline-none focus:border-[#D4AF37]/50 placeholder-zinc-650 focus:placeholder-transparent resize-none font-mono leading-relaxed"
-                      placeholder={isChatInputFocused ? "" : "Descreva mudanças:"}
-                    />
-
-                    {/* Small Paper Plane Button on the Right */}
-                    <button
-                      type="submit"
-                      disabled={isChatGenerating || !chatInputText.trim()}
-                      className="w-10 h-[72px] shrink-0 bg-[#D4AF37] hover:bg-white text-black rounded flex items-center justify-center transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
-                      title="Conversar e Renderizar (Enter)"
-                    >
-                      {isChatGenerating ? (
-                        <Loader2 size={16} className="animate-spin" />
-                      ) : (
-                        <Send size={16} />
-                      )}
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              {/* Right Column: Active Scene Preview */}
-              <div className="w-full lg:w-[380px] xl:w-[420px] shrink-0 border-t lg:border-t-0 lg:border-l border-zinc-800/80 bg-[#121212] p-5 flex flex-col justify-between overflow-y-auto space-y-4 min-w-0">
-                <div className="space-y-4 w-full">
-                  <span className="text-[9px] font-mono tracking-widest uppercase text-zinc-500 block font-bold border-b border-zinc-800 pb-1.5 text-left">
-                    Ilustração Ativa da Cena
-                  </span>
-
-                  {/* Active Widescreen 16:9 Image Preview */}
-                  <div 
-                    onClick={() => scene.generatedImageUrl && setZoomedImageUrl(scene.generatedImageUrl)}
-                    className={`relative aspect-[16/9] w-full rounded overflow-hidden border border-[#333] bg-black ${scene.generatedImageUrl ? "cursor-pointer" : ""}`}
-                    title={scene.generatedImageUrl ? "Clique para ampliar a imagem" : undefined}
-                  >
-                    {scene.generatedImageUrl ? (
-                      <>
-                        <img 
-                          src={scene.generatedImageUrl} 
-                          alt="Imagem Ativa" 
-                          className="w-full h-full object-cover"
-                          referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            const target = e.currentTarget;
-                            const retries = parseInt(target.getAttribute("data-retries") || "0");
-                            if (retries < 5) {
-                              target.setAttribute("data-retries", String(retries + 1));
-                              setTimeout(() => {
-                                const baseSrc = target.src.split("?")[0];
-                                target.src = "";
-                                target.src = baseSrc + "?retry=" + Date.now();
-                              }, 1000);
-                            }
-                          }}
-                        />
-                        {!scene.generatedImageUrl.startsWith("data:image/svg+xml") && (
-                          <div className="absolute bottom-2 left-2 bg-black/80 px-2 py-0.5 rounded text-[8px] font-mono text-zinc-300 border border-zinc-800 shadow">
-                            {(() => {
-                              const m = activeImageVersion?.model || scene.selectedModel || scene.engineName;
-                              if (!m) return "IA";
-                              const { badge, display } = formatModelDisplayLabel(m, openAiDalleModel);
-                              return `${badge} ${display}`;
-                            })()}
-                          </div>
-                        )}
-                        {scene.generatedImageUrl.startsWith("data:image/svg+xml") && (
-                          <div className="absolute top-2 left-2 right-2 bg-amber-950/95 border border-amber-500/25 p-2 text-[8px] text-amber-200 flex items-start gap-1.5 rounded-md backdrop-blur-sm z-10 text-left animate-fadeIn shadow-lg">
-                            <AlertTriangle size={12} className="text-[#D4AF37] shrink-0 mt-0.5" />
-                            <div className="flex-1 leading-snug">
-                              <strong>Esboço de Standby Ativo:</strong> Motor de IA offline ou limite de faturamento excedido.
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center text-zinc-600">
-                        <ImageIcon size={28} className="opacity-40 mb-1" />
-                        <span className="text-[9px] font-mono uppercase tracking-widest">Sem imagem ativa</span>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Active Scene Meta */}
-                  <div className="space-y-3 font-mono text-[10px] bg-black/45 p-3.5 rounded border border-zinc-850 w-full text-left">
-                    <div>
-                      <span className="text-zinc-500 uppercase block font-bold text-[8.5px]">Texto/Narração original:</span>
-                      <p className="text-[#E0D8D0] font-sans italic mt-1 text-xs leading-relaxed select-text whitespace-pre-wrap break-words">
-                        {scene.text ? `"${scene.text}"` : <span className="text-zinc-500 font-sans not-italic text-[11px]">(Nenhum texto de narração inserido)</span>}
-                      </p>
-                    </div>
-
-                    <div className="border-t border-zinc-900 pt-2.5">
-                      <span className="text-[#D4AF37] uppercase block font-bold text-[8.5px]">Diretriz Visual (PT-BR):</span>
-                      <div className="text-zinc-300 font-sans mt-1 text-[11px] leading-relaxed max-h-36 overflow-y-auto select-text font-light pr-1 text-left whitespace-pre-wrap break-words border border-zinc-900/60 bg-black/30 p-2 rounded w-full">
-                        {scene.description || "Nenhuma diretriz"}
-                      </div>
-                    </div>
-
-                    <div className="border-t border-zinc-900 pt-2.5">
-                      <span className="text-[#D4AF37] uppercase block font-bold text-[8.5px]">Prompt de Imagem Ativo (EN):</span>
-                      <div className="text-zinc-400 mt-1 text-[10px] leading-relaxed font-mono max-h-36 overflow-y-auto select-all pr-1 text-left whitespace-pre-wrap break-words border border-zinc-900/60 bg-black/30 p-2 rounded w-full">
-                        {scene.prompt || "Nenhum prompt"}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="border-t border-zinc-800/85 pt-4">
-                  <button
-                    type="button"
-                    onClick={() => onCloseStudio?.()}
-                    className="w-full py-2 bg-zinc-900 hover:bg-zinc-800 text-[#E0D8D0] border border-zinc-800 font-mono text-[9px] uppercase tracking-widest rounded cursor-pointer transition-colors"
-                  >
-                    Pronto e Concluído
-                  </button>
-                </div>
-              </div>
-
-            </div>
+            <StudioVisualMarker
+              sceneId={scene.id}
+              activeSceneImageUrl={scene.generatedImageUrl}
+              sceneText={scene.text}
+              sceneDescription={scene.description}
+              scenePrompt={scene.prompt}
+              draft={scene.visualMarkerDraft}
+              chatHistory={activeChatHistory}
+              isGenerating={isMarkerGenerating}
+              generationError={markerError}
+              selectedImageModel={selectedChatModel}
+              enabledImageModels={enabledImageModels}
+              selectedPromptModel={selectedPromptModel}
+              enabledPromptModels={enabledPromptModels}
+              openAiKey={openAiKey}
+              openAiModel={openAiModel}
+              openAiDalleModel={openAiDalleModel}
+              onSelectImageModel={setSelectedChatModel}
+              onSelectPromptModel={setSelectedPromptModel}
+              onChangeDraft={(nextDraft) => onUpdateMarkerDraft?.(scene.id, nextDraft)}
+              onGenerateCorrection={(payload) => onRunVisualMarker?.(scene.id, payload)}
+              onApplyCandidateToScene={(explicitAttempt) => onApplyMarkerCandidate?.(scene.id, explicitAttempt)}
+              onApplyHistoryImageToScene={(msg) => handleSelectChatImage(msg)}
+              onContinueEditingCandidate={() => onContinueEditingMarkerCandidate?.(scene.id)}
+              onDismissWithoutApproval={(latestDraft) => onDismissStudioDraft?.(scene.id, latestDraft)}
+              onZoomImage={(url) => setZoomedImageUrl(url)}
+              flushRef={studioFlushRef}
+            />
           </div>
         </div>,
         document.body

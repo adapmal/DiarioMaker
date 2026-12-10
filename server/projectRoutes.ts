@@ -66,11 +66,15 @@ export function projectRoutes(repository = projectRepository, picker = nativePic
   }));
   router.get("/api/project-documents/:id/assets/:key", endpoint(async (req, res) => {
     const item = await repository.asset(req.params.id, req.params.key);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
     res.type(item.mime).sendFile(item.file);
   }));
   router.get("/api/project-documents/:id/files", endpoint(async (req, res) => {
     const relative = String(req.query.path || "");
     if (!/^(imagens\/|midias\/|narration\.)/.test(relative) || !/\.(png|jpe?g|webp|svg|gif|mp3|wav|m4a|aac|ogg|flac)$/i.test(relative)) throw new ProjectError("Mídia inválida.", 403);
+    if (/imagem_[a-f0-9]{64}\./i.test(relative)) {
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    }
     res.sendFile(await confinedFile(await repository.root(req.params.id), relative));
   }));
   // Both legacy and new clients use this route. All identical bytes are stored once.
