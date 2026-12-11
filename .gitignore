@@ -5,6 +5,7 @@ coverage/
 scratch/
 project_registry.json
 project-transfers/
+library_local/
 .DS_Store
 *.log
 .env*

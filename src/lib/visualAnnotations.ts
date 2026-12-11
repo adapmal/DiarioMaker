@@ -657,10 +657,11 @@ export function attemptFromCandidate(
   return {
     id: candidate.id || `attempt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     imageUrl: candidate.url,
-    baseImageUrl: fallbackBaseUrl,
+    baseImageUrl: candidate.baseImageUrl || fallbackBaseUrl,
     model: candidate.model,
     engineName: candidate.engineName,
     promptUsed: candidate.promptUsed,
+    assetRefsUsed: candidate.assetRefsUsed ? structuredClone(candidate.assetRefsUsed) : undefined,
     descriptionUsed: candidate.descriptionUsed,
     reasoning: candidate.reasoning,
     timestamp: candidate.timestamp,
@@ -678,7 +679,7 @@ export function attemptFromCandidate(
 export function upsertUnappliedAttempt(
   existing: VisualStudioAttempt[] | undefined,
   incoming: VisualStudioAttempt,
-  maxAttempts = 20
+  maxAttempts = Number.POSITIVE_INFINITY
 ): VisualStudioAttempt[] {
   const list = (existing || []).map((item) => ({ ...item }));
   const matchIdx = list.findIndex(
@@ -822,11 +823,13 @@ export function recoverUnappliedAttempt(
   if (!attempt) return draft;
 
   const candidateObj: VisualMarkerCandidate = {
+    baseImageUrl: attempt.baseImageUrl,
     id: attempt.id,
     url: attempt.imageUrl,
     model: attempt.model,
     engineName: attempt.engineName,
     promptUsed: attempt.promptUsed,
+    assetRefsUsed: attempt.assetRefsUsed ? structuredClone(attempt.assetRefsUsed) : undefined,
     descriptionUsed: attempt.descriptionUsed,
     reasoning: attempt.reasoning,
     timestamp: attempt.timestamp,

@@ -8,6 +8,9 @@ import multer from "multer";
 import { execSync, execFile } from "child_process";
 import { generateOpenAiImage, generateGoogleImage, resolveImageModel, ImageRequestError, openAiImageSize } from "./server/imageGeneration";
 import { projectRoutes, projectRepository } from "./server/projectRoutes";
+import { libraryRoutes } from "./server/libraryRoutes";
+import { readSceneAssetRefs } from "./server/sceneAssets";
+import { appendAssetContinuity, assetReferenceManifest, assetContinuityBlock } from "./src/lib/sceneAssets";
 import { confinedFile } from "./server/projectRepository";
 import { resolvePromptModelRouting } from "./src/lib/batchGenerationUtils";
 
@@ -210,6 +213,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.use(projectRoutes());
+app.use("/api/library", libraryRoutes());
 
 // Server-side robust session API
 app.get("/api/storyboard/session", (req, res) => {
@@ -2201,6 +2205,9 @@ app.get("/api/storyboard/logs", (req, res) => {
 });
 
 app.post("/api/storyboard/regenerate-scene", async (req, res) => {
+  let sceneAssetRefs;
+  try { sceneAssetRefs = readSceneAssetRefs(req.body.assetRefs); }
+  catch (err: any) { return res.status(400).json({ error: err.message }); }
   const { 
     text, 
     stylePreference, 
@@ -2259,7 +2266,7 @@ Ensure the clothing style, hair, skin features, props, facial structures, color 
     }).join("\n");
   }
 
-  const userPromptText = `Generate a fresh, high-quality visual description (written in Brazilian Portuguese (PT-BR) ONLY) and a detailed English image prompt for this storyboard segment narration.
+  const userPromptText = appendAssetContinuity(`Generate a fresh, high-quality visual description (written in Brazilian Portuguese (PT-BR) ONLY) and a detailed English image prompt for this storyboard segment narration.
 
 Narration Segment: "${text}"
 ${generationGuidelines ? `\nCRITICAL USER INSTRUCTIONS & CORRECTIONS (MUST OVERRIDE & PRIORITIZE):\n"${generationGuidelines.trim()}"\n` : ""}
@@ -2273,7 +2280,7 @@ Provide your output strictly as a JSON object with two keys:
 
 Styling Directive: ${styleGuidance}
 ${directionPrompt}
-${toolGuidance}${connectedContext}`;
+${toolGuidance}${connectedContext}`, sceneAssetRefs);
 
   const headerOpenAiKey = (req.headers["x-openai-key"] as string) || "";
   const effectiveOpenAiKey = headerOpenAiKey || loadUserConfig()?.customOpenAiKey || process.env.OPENAI_API_KEY || "";
@@ -2395,6 +2402,9 @@ ${toolGuidance}${connectedContext}`;
 
 // AI Chat Editor for interactive script modifications and art direction chats
 app.post("/api/storyboard/chat-edit", async (req, res) => {
+  let sceneAssetRefs;
+  try { sceneAssetRefs = readSceneAssetRefs(req.body.assetRefs); }
+  catch (err: any) { return res.status(400).json({ error: err.message }); }
   const {
     sceneText,
     chatHistory,
@@ -2456,7 +2466,7 @@ The current visual description of the scene (PT-BR):
 "${currentDescription || ""}"
 
 The current English image prompt:
-"${currentPrompt || ""}"${connectedContext}
+"${appendAssetContinuity(currentPrompt || "", [])}"${connectedContext}\n${assetContinuityBlock(sceneAssetRefs)}
 
 Previous Conversation History:
 ${chatContext || "(No prior history in this session)"}
@@ -2733,12 +2743,16 @@ app.post("/api/storyboard/generate-image", async (req, res) => {
     const { prompt, model, visualInstructionImage, referenceImages, customApiKey } = req.body;
     if (!prompt || typeof prompt !== "string") throw new ImageRequestError("O prompt de imagem é obrigatório.");
     const selected = resolveImageModel(model, req.get("x-openai-dalle-model") || undefined);
+    const assetRefs = readSceneAssetRefs(req.body.assetRefs);
+    const effectivePrompt = appendAssetContinuity(prompt, assetRefs);
+    const allReferences = [...(Array.isArray(referenceImages) && referenceImages.length ? referenceImages : visualInstructionImage ? [{ url: visualInstructionImage, role: "general_reference" }] : []), ...assetReferenceManifest(assetRefs)];
+    if (allReferences.length > 16) throw new ImageRequestError("Esta geração reúne mais de 16 referências. Remova imagens menos importantes no painel de elementos antes de gerar.");
 
     let reference: any = null;
-    if (Array.isArray(referenceImages) && referenceImages.length > 0) {
-      const allowedRoles = new Set(["base", "annotation_map", "general_reference", "annotation_reference"]);
+    if (allReferences.length > 0) {
+      const allowedRoles = new Set(["base", "annotation_map", "general_reference", "annotation_reference", "asset_reference"]);
       const resolvedRefs = [];
-      for (const item of referenceImages) {
+      for (const item of allReferences) {
         const refUrl = typeof item === "string" ? item : item?.url;
         const refLabel = typeof item === "object" && item?.label ? String(item.label) : undefined;
         const refRole =
@@ -2769,11 +2783,12 @@ app.post("/api/storyboard/generate-image", async (req, res) => {
     if (selected.provider === "openai") {
       const key = req.get("x-openai-key") || loadUserConfig()?.customOpenAiKey || process.env.OPENAI_API_KEY;
       if (!key) throw new ImageRequestError("Insira uma chave OpenAI válida nas configurações.");
-      imageUrl = await generateOpenAiImage(key, selected.model, prompt, reference);
+      imageUrl = await generateOpenAiImage(key, selected.model, effectivePrompt, reference);
     } else {
-      imageUrl = await generateGoogleImage(getGeminiClient(req.get("x-gemini-key") || customApiKey), selected.model, prompt, reference);
+      imageUrl = await generateGoogleImage(getGeminiClient(req.get("x-gemini-key") || customApiKey), selected.model, effectivePrompt, reference);
     }
     res.json({ imageUrl, isAiGenerated: true, generationError: "", metadata: {
+      promptUsed: effectivePrompt,
       engineName: selected.model, resolution: selected.provider === "openai" ? openAiImageSize(selected.model) : "16:9"
     } });
   } catch (err: any) {

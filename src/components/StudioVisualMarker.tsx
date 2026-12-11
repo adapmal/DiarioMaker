@@ -30,6 +30,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type {
+  ImageVersion,
   StudioChatMessage,
   VisualAnnotation,
   VisualAnnotationIntent,
@@ -39,6 +40,7 @@ import type {
 } from "../types";
 import { getCachedImage } from "../lib/cacheStore";
 import { isSameImage } from "../lib/imageUtils";
+import { changeStudioBackground, collectStudioVersions, studioVersionOrigin } from "../lib/studioVersions";
 import { resizeAndCompressImage } from "../utils";
 import { formatModelDisplayLabel } from "../lib/modelLabel";
 import {
@@ -83,6 +85,7 @@ export interface UnifiedStudioGeneratePayload {
 interface StudioVisualMarkerProps {
   sceneId: string;
   activeSceneImageUrl?: string;
+  imageVersions?: ImageVersion[];
   sceneText?: string;
   sceneDescription?: string;
   scenePrompt?: string;
@@ -101,7 +104,7 @@ interface StudioVisualMarkerProps {
   onSelectPromptModel: (model: string) => void;
   onChangeDraft: (nextDraft: VisualMarkerDraft) => void;
   onGenerateCorrection: (payload: UnifiedStudioGeneratePayload) => Promise<void> | void;
-  onApplyCandidateToScene: (explicitAttempt?: VisualStudioAttempt) => void;
+  onApplyCandidateToScene: (explicitAttempt?: VisualStudioAttempt, latestDraft?: VisualMarkerDraft) => void;
   onApplyHistoryImageToScene?: (msg: StudioChatMessage) => void;
   onContinueEditingCandidate: () => void;
   onDismissWithoutApproval?: (latestDraft: VisualMarkerDraft) => void;
@@ -206,6 +209,7 @@ const TEXT_UNDO_DEBOUNCE_MS = 700;
 export default function StudioVisualMarker({
   sceneId,
   activeSceneImageUrl,
+  imageVersions = [],
   scenePrompt,
   draft,
   chatHistory,
@@ -231,7 +235,7 @@ export default function StudioVisualMarker({
 }: StudioVisualMarkerProps) {
   // Local immediate state prevents typing lag and drag save storms (synced to parent via debounce or explicit flush)
   const [localDraft, setLocalDraft] = useState<VisualMarkerDraft>(() =>
-    buildInitialDraft(draft, activeSceneImageUrl)
+    buildInitialDraft(changeStudioBackground(draft, activeSceneImageUrl || ""), activeSceneImageUrl)
   );
   const localDraftRef = useRef<VisualMarkerDraft>(localDraft);
   const isDirtyRef = useRef(false);
@@ -252,9 +256,8 @@ export default function StudioVisualMarker({
   const [defaultIntent, setDefaultIntent] = useState<VisualAnnotationIntent>("change");
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
-  const [subView, setSubView] = useState<"marker" | "compare">(() =>
-    draft?.candidate?.url ? "compare" : "marker"
-  );
+  const [subView, setSubView] = useState<"marker" | "compare">("marker");
+  const [showVersions, setShowVersions] = useState(true);
   const [rightPanelTab, setRightPanelTab] = useState<"markers" | "history">("markers");
   const [showPromptPreview, setShowPromptPreview] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>("");
@@ -304,6 +307,7 @@ export default function StudioVisualMarker({
   const unappliedAttempts = localDraft.unappliedAttempts || [];
   const candidateIdentity = candidate ? candidate.id || `${candidate.url}::${candidate.timestamp}` : null;
   const prevCandidateIdentityRef = useRef<string | null>(candidateIdentity);
+  const studioVersions = useMemo(() => collectStudioVersions({ id: sceneId, generatedImageUrl: activeSceneImageUrl, imageVersions, chatHistory, visualMarkerDraft: localDraft }), [sceneId, activeSceneImageUrl, imageVersions, chatHistory, localDraft]);
 
   // Helper: immediately flush any unsaved local text edits to parent App state and return latest draft
   const flushPendingDraft = (): VisualMarkerDraft => {
@@ -349,7 +353,7 @@ export default function StudioVisualMarker({
 
   // Re-initialize cleanly when sceneId changes
   useEffect(() => {
-    const initial = buildInitialDraft(draft, activeSceneImageUrl);
+    const initial = buildInitialDraft(changeStudioBackground(draft, activeSceneImageUrl || ""), activeSceneImageUrl);
     localDraftRef.current = initial;
     isDirtyRef.current = false;
     lastSyncedUpdatedAtRef.current = draft?.updatedAt || "";
@@ -1179,6 +1183,7 @@ export default function StudioVisualMarker({
               preserveRest: restoredPreserveRest,
               generalPrompt: restoredGeneralPrompt,
               generalReferencesSnapshot: restoredGeneralRefs,
+              assetRefsUsed: msg.assetRefsUsed,
             }
           : undefined,
         updatedAt: new Date().toISOString(),
@@ -1208,12 +1213,19 @@ export default function StudioVisualMarker({
         preserveRest: msg.preserveRestUsed,
         generalPrompt: msg.generalPromptUsed,
         generalReferencesSnapshot: msg.generalReferencesUsed,
+        assetRefsUsed: msg.assetRefsUsed,
       },
     }));
     setSubView("compare");
   };
 
   const handleRecoverAttempt = (attemptId: string, mode: "compare" | "continue" | "reedit") => {
+    if (mode === "continue") {
+      const attempt = localDraftRef.current.unappliedAttempts?.find(item => item.id === attemptId);
+      if (attempt) selectBackground(attempt.imageUrl);
+      setShowUnappliedPopover(false);
+      return;
+    }
     flushPendingDraft();
     commitStructuralDraft(
       (cur) => recoverUnappliedAttempt(cur, attemptId, mode),
@@ -1224,27 +1236,27 @@ export default function StudioVisualMarker({
     if (mode !== "compare") {
       setRightPanelTab("markers");
       setStatusMessage(
-        mode === "continue"
-          ? "Tentativa recuperada para continuar corrigindo (Esc volta à base original)."
-          : "Instruções, marcações e referências originais da tentativa restauradas."
+        "Instruções, marcações e referências originais da tentativa restauradas."
       );
     }
   };
 
   const handleReturnToOriginNow = () => {
-    const flushed = flushPendingDraft();
-    const restored = dismissStudioDraftWithoutApproval(flushed);
-    if (onDismissWithoutApproval) {
-      onDismissWithoutApproval(flushed);
-    } else {
-      commitStructuralDraft(() => restored, { resetAnnotationUndo: true });
-    }
-    localDraftRef.current = restored;
-    lastSyncedUpdatedAtRef.current = restored.updatedAt;
-    setLocalDraft(restored);
-    setMarkerHistory(createMarkerHistory(restored.annotations));
+    selectBackground(localDraftRef.current.originCheckpoint?.baseImage.url || activeSceneImageUrl || "");
+  };
+
+  const selectBackground = (url: string) => {
+    commitStructuralDraft(cur => changeStudioBackground(cur, url));
+    setSubView("marker"); setZoom(1); setNaturalSize(null);
+    setStatusMessage("Fundo de edição selecionado. Suas marcações e instruções foram mantidas.");
+  };
+
+  const activateVersion = (version: ImageVersion) => {
+    const latest = flushPendingDraft();
+    onApplyCandidateToScene({ id: version.id, imageUrl: version.url, baseImageUrl: version.baseImageUrl,
+      timestamp: version.timestamp, model: version.model, engineName: version.engineName,
+      promptUsed: version.prompt, descriptionUsed: version.description, assetRefsUsed: version.assetRefsUsed }, latest);
     setSubView("marker");
-    setStatusMessage("Retornou à base original e suas marcações (tentativas salvas em 'Tentativas não aplicadas').");
   };
 
   const conflictChangeIds = new Set(conflicts.map((c) => c.changeId));
@@ -1297,6 +1309,10 @@ export default function StudioVisualMarker({
           >
             <Crosshair size={11} />
             <span>Editor &amp; Marcações ({annotations.length})</span>
+          </button>
+
+          <button type="button" onClick={() => setShowVersions(v => !v)} aria-expanded={showVersions} className="px-2.5 py-1 rounded text-[10px] border border-blue-600/50 bg-blue-950/30 text-blue-200 flex items-center gap-1.5">
+            <Layers size={12} /> Versões da cartela ({studioVersions.length}) {showVersions ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
 
           <button
@@ -1437,7 +1453,7 @@ export default function StudioVisualMarker({
                           type="button"
                           onClick={() => {
                             setShowUnappliedPopover(false);
-                            onApplyCandidateToScene(att);
+                            onApplyCandidateToScene(att, flushPendingDraft());
                           }}
                           className="ml-auto px-2 py-1 rounded bg-[#D4AF37] hover:bg-white text-black text-[9px] font-mono uppercase font-bold cursor-pointer flex items-center gap-1"
                         >
@@ -1458,7 +1474,7 @@ export default function StudioVisualMarker({
               data-refining-intermediate-banner="true"
               className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-950/50 border border-amber-600/50 text-[9.5px] font-mono text-amber-200"
             >
-              <span>Refinando tentativa · Esc volta à base original</span>
+              <span>Refinando uma versão · Marcações preservadas ao fechar</span>
               <button
                 type="button"
                 onClick={handleReturnToOriginNow}
@@ -1487,6 +1503,28 @@ export default function StudioVisualMarker({
           )}
         </div>
       </div>
+
+      {showVersions && <section aria-label="Versões da cartela" className="shrink-0 border-b border-zinc-800 bg-[#101014] px-3 pt-2 pb-2">
+        <div className="flex gap-3 overflow-x-auto overscroll-contain pb-1" tabIndex={0}>
+          {studioVersions.map(version => {
+            const active = isSameImage(version.url, activeSceneImageUrl);
+            const background = isSameImage(version.url, baseUrl);
+            const origin = studioVersionOrigin(version, studioVersions);
+            return <article key={version.id + version.letter} aria-label={`Versão ${version.letter}`} className={`w-[216px] shrink-0 rounded-lg border p-1.5 ${active ? "border-emerald-500 bg-emerald-950/20" : background ? "border-blue-500 bg-blue-950/20" : "border-zinc-700 bg-zinc-900/50"}`}>
+              <button type="button" onClick={() => selectBackground(version.url)} className="block w-full aspect-video bg-black rounded overflow-hidden relative" title={`Editar sobre a versão ${version.letter}, mantendo as marcações`} aria-label={`Usar versão ${version.letter} como fundo de edição`}>
+                <ReferenceThumbnail url={version.url} alt={`Versão ${version.letter}`} className="w-full h-full object-contain" />
+                <span className="absolute top-1 left-1 rounded bg-black/80 px-1.5 text-xs text-white">{version.letter}</span>
+                {(active || background) && <span className="absolute bottom-1 left-1 right-1 text-[10px] rounded bg-black/80 px-1 text-white">{[active && "Ativa na cartela", background && "Fundo de edição"].filter(Boolean).join(" · ")}</span>}
+              </button>
+              <p className="text-[10px] text-zinc-300 truncate py-1" title={version.prompt}>{origin.generation === 0 ? "Imagem original / geração inicial" : origin.generation === null ? "Origem não identificada" : `${origin.generation}ª geração derivada${origin.parent ? ` · da versão ${origin.parent}` : ""}`}</p>
+              <div className="flex gap-1">
+                <button type="button" disabled={active} onClick={() => activateVersion(version)} aria-label={`Tornar versão ${version.letter} ativa`} className={`flex-1 rounded py-1 text-[10px] font-semibold ${active ? "bg-emerald-950 text-emerald-300" : "bg-[#D4AF37] text-black hover:bg-white"}`}>{active ? "✓ Ativa" : "Tornar ativa"}</button>
+                <button type="button" onClick={() => onZoomImage?.(version.url)} aria-label={`Ampliar versão ${version.letter}`} className="rounded border border-zinc-600 p-1 text-zinc-300"><Maximize2 size={13} /></button>
+              </div>
+            </article>;
+          })}
+        </div>
+      </section>}
 
       {/* Base image mismatch alert */}
       {hasBaseImageMismatch && activeSceneImageUrl && (
@@ -1595,8 +1633,8 @@ export default function StudioVisualMarker({
                 type="button"
                 disabled={isCandidateAlreadyActive}
                 onClick={() => {
-                  flushPendingDraft();
-                  onApplyCandidateToScene();
+                  const latest = flushPendingDraft();
+                  onApplyCandidateToScene(undefined, latest);
                 }}
                 className={`px-3.5 py-2 text-[10px] font-mono uppercase font-bold rounded flex items-center gap-1.5 shadow-md transition-all ${
                   isCandidateAlreadyActive
@@ -1627,13 +1665,10 @@ export default function StudioVisualMarker({
               <button
                 type="button"
                 onClick={() => {
-                  flushPendingDraft();
-                  onContinueEditingCandidate();
-                  setSubView("marker");
-                  setActiveAnnotationId(null);
+                  selectBackground(candidate.url);
                 }}
                 className="px-3 py-2 bg-emerald-950/50 hover:bg-emerald-900/60 border border-emerald-700/60 text-emerald-200 text-[10px] font-mono uppercase font-bold rounded flex items-center gap-1.5 cursor-pointer transition-all"
-                title="Iniciar novo refinamento sobre este resultado (Esc volta à base original mantendo esta tentativa recuperável)"
+                title="Usar este resultado como fundo de edição, mantendo as marcações"
               >
                 <Crosshair size={12} />
                 <span>Continuar corrigindo este resultado</span>
@@ -2098,7 +2133,7 @@ export default function StudioVisualMarker({
                               <button
                                 type="button"
                                 disabled={isActive}
-                                onClick={() => onApplyHistoryImageToScene?.(msg)}
+                                onClick={() => activateVersion({ id: msg.id, url: msg.imageUrl!, baseImageUrl: msg.baseImageUrl, timestamp: msg.timestamp, model: msg.model, prompt: msg.promptUsed, description: msg.descriptionUsed, assetRefsUsed: msg.assetRefsUsed })}
                                 className={`py-1 px-1.5 rounded text-[9px] font-mono uppercase font-bold flex items-center justify-center gap-1 transition-all ${
                                   isActive
                                     ? "bg-emerald-950/50 text-emerald-400 border border-emerald-800 cursor-default"
@@ -2121,14 +2156,7 @@ export default function StudioVisualMarker({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  commitStructuralDraft(
-                                    (cur) => ({
-                                      ...createCleanMarkerDraft(msg.imageUrl!, preserveRest),
-                                      unappliedAttempts: cur.unappliedAttempts || [],
-                                    }),
-                                    { resetAnnotationUndo: true }
-                                  );
-                                  setSubView("marker");
+                                  selectBackground(msg.imageUrl!);
                                   setRightPanelTab("markers");
                                 }}
                                 className="flex-1 py-1 px-1.5 rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white text-[9px] font-mono uppercase cursor-pointer"

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
+import { mergeAssetBindings } from "../src/lib/sceneAssets";
 import {
   buildManualEditPatch,
   reconcileManualEditSession,
@@ -117,6 +118,7 @@ function createEditSessionHarness(initialScenes: any[]) {
   );
 
   const appState: any = {
+    structuredClone, mergeAssetBindings,
     scenes: structuredClone(initialScenes),
     history: [] as any[],
     redo: [] as any[],

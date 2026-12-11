@@ -153,4 +153,139 @@ Quando for continuar o desenvolvimento no **Antigravity**, recomenda-se explorar
 4. **Modo Apresentação / Pitching Deck**: Tela cheia interativa para apresentar o storyboard a clientes com transições de câmera.
 
 ---
+## 7. Acervo Local e Global — atualização de 10/12/2026
+
+(autor: Lp / Codex, 2026-12-10)
+
+As configurações agora têm a seção **Acervo**, com Estilos, Personagens,
+Objetos e Cenários. Estilos alimentam os seletores e a geração já existente;
+as demais categorias permitem cadastro textual, versões, imagens de referência
+e fichas visuais. As chamadas `@` vinculam cópias desses elementos às cenas.
+
+- `src/components/LibrarySettings.tsx`: edição local e comparação Local/Global.
+- `src/lib/useLibrary.ts`: carrega a cópia do servidor e mantém o cache de estilos.
+- `server/libraryRepository.ts`: persistência, migração de estilos, comparação e aplicação.
+- `server/libraryRoutes.ts`: rotas sob `/api/library`.
+- `server/libraryContract.ts`: regras criadas no Global na primeira publicação;
+  nunca substitui um `00-LEIA-PRIMEIRO.md` existente. O contrato de imagens também
+  é disponibilizado em `01-FORMATO-ACERVO-V2.md`, sem sobrescrever arquivos existentes.
+
+O arquivo local `library_local/library.json` (ignorado pelo Git) contém verbetes,
+revisões de origem, caminho configurável do Drive e autoria. O navegador mantém
+os estilos na chave anterior para compatibilidade e guarda uma cópia anterior
+em `ethos_artistic_styles_before_library`. Se outro navegador tiver estilos
+divergentes, o painel oferece revisão antes de adotá-los no acervo local.
+
+**Fluxo:** salvar um verbete existente altera apenas o Local. Verificar Global
+gera uma comparação sem importar; Publicar alterações gera uma comparação sem
+publicar. A confirmação aplica somente os itens selecionados. Novos verbetes
+podem ser criados sem confirmação de atualização, mas duplicatas por ID ou nome
+são bloqueadas. Se o Drive falhar, o cadastro salvo no Local é preservado.
+Remover do Local não exclui conteúdo global. Rascunhos do formulário sobrevivem
+à troca entre Configurações e Storyboard durante a sessão.
+
+**Contrato compartilhado:** cada verbete fica em
+`<estilos|personagens|objetos|cenarios>/<entry.id>/revisions/<revision.id>.json`.
+Uma revisão tem `schemaVersion`, `id`, `parentIds`, `entry`, `author`, `createdAt`.
+Revisões publicadas são imutáveis. A revisão atual não é pai de nenhuma outra;
+mais de uma revisão atual significa conflito, sem escolha automática por data.
+Um pai ausente significa histórico ainda incompleto. Publicação explícita de uma
+edição conciliada pode substituir vários pais, preservando todas as revisões.
+
+As comparações expiram em dez minutos e são verificadas novamente ao confirmar.
+Mudança no Local, no verbete global ou no caminho bloqueia uma confirmação antiga.
+O rename local não oferece exclusão mútua distribuída: publicações simultâneas
+em computadores desconectados podem criar ramificações, detectadas quando os
+arquivos chegarem. O botão verifica a pasta montada; não força nem confirma a
+sincronização do Google Drive para a nuvem.
+
+Validação: `npm run lint`, `npm run build`, `npm test`. Os testes de acervo usam
+pastas temporárias e simulam duas instalações, aprovação seletiva, escrita local,
+Drive indisponível, comparação vencida por mudança e revisões concorrentes.
+
+## 8. Chamadas de acervo, referências e fichas visuais — 10/12/2026
+
+`SceneAssetInstructions.tsx` substitui a caixa de instruções da cartela. Digitar
+`@` abre sugestões textuais de personagens, objetos e cenários, filtradas por
+nome, palavra-chave e versão; setas/Enter selecionam e Escape fecha. O popup
+acompanha o cursor e fica contido no campo, sem miniaturas ou chips abaixo dele.
+Estilos são escolhidos exclusivamente no campo **Estilo de imagem**.
+O único botão **@ Elementos da cena**, ao lado do título, abre as adaptações
+individuais, referências extras, troca de versões e criação de temporários.
+Sugestões por palavras inteiras ignoram acentos; ambiguidade exige escolha.
+**Gerar Cenas Vazias** oferece autoaplicação opcional das sugestões sem ambiguidade.
+Nenhuma dessas buscas usa API de IA. Uma análise semântica de entidades ausentes
+do acervo com IA continua sendo uma extensão opcional, não implementada aqui.
+
+- `src/lib/sceneAssets.ts`: resolução de nomes, sugestões, snapshots textuais,
+  bloco de continuidade idempotente, rótulos de referência e mesclagem de chamadas.
+- `src/lib/assetImages.ts`: copia imagens do acervo para IndexedDB e resolve
+  `idb://` antes de enviá-las ao servidor. Falha de cache impede o envio incompleto.
+- `AssetReferenceImages.tsx`: upload, arrastar/soltar e colar em área focada;
+  finalidades de rosto/identidade, roupa, ambiente, estilo, ficha e geral.
+- `SaveImageToLibrary.tsx`: botão **Salvar no acervo** em cartelas com imagem.
+  Cria um novo verbete com a imagem inteira e descrição revisável; não modifica
+  automaticamente as referências ativas da cena nem um verbete global existente.
+- `server/libraryMedia.ts`: arquivos imutáveis `media/<sha256>.<png|jpg|webp>`;
+  valida formato, tamanho, caminho e hash. O Global nunca contém Base64 nos JSONs.
+- `server/sceneAssets.ts`: valida os snapshots recebidos antes de gerar.
+
+O schema do acervo passa a **2**, mantendo leitura de revisões antigas da versão 1.
+Cada base/versão aceita até 12 imagens, de até 12 MB cada. A comparação traz as
+imagens globais para cache sem aplicar suas definições; referências ausentes ou
+corrompidas bloqueiam o pull. Upload: `POST /api/library/images`; leitura Base64:
+`GET /api/library/images/:name`. Publicação copia as imagens antes da revisão.
+
+`StoryboardScene.assetRefs` guarda identificação, descrição base/versão, revisão
+de origem, imagens independentes do acervo e `overrides` específicos da cena.
+Revisões posteriores do acervo não mudam cenas existentes: o painel oferece
+atualização explícita da cópia. Dividir preserva os vínculos; mesclar conserva
+instâncias divergentes e renomeia suas chamadas para evitar colisões. Documentos
+de projeto materializam imagens aninhadas em disco, incluindo `assetRefsUsed`
+no histórico e nas tentativas do Estúdio. Adaptar referências marca o prompt
+como alterado e participa do salvamento e do Desfazer.
+
+As rotas `regenerate-scene` e `chat-edit` recebem descrições e adaptações; a rota
+`generate-image` acrescenta referências rotuladas com papel `asset_reference`.
+Até 24 elementos por cena e 16 imagens por geração (incluindo base/marcações).
+As imagens de cada personagem permanecem identificadas separadamente.
+Modelos incompatíveis com referências continuam retornando erro: o usuário
+pode escolher **Usar apenas as descrições do acervo nesta cena** explicitamente.
+Não existe descarte silencioso de imagens nem troca automática de provedor.
+
+No Acervo, **Gerar ficha visual** usa o modelo escolhido e as referências da
+base/versão. A ficha entra no rascunho para revisão antes de salvar. É uma ação
+de geração de IA com o provedor já configurado. Miniaturas usam `object-contain`
+para mostrar a ficha inteira; o renderizador de cenas mantém seu cover 16:9.
+
+Validação desta etapa: TypeScript, build e testes com provedores simulados;
+cobertura de chamadas, fases ambíguas, continuidade, referências rotuladas,
+mesclagem, mídia compartilhada incompleta/corrompida e reabertura de projetos.
+Não é necessário chamar uma API paga para executar a suíte.
+
+## 9. Instruções e geração do Estúdio em segundo plano — 11/12/2026
+
+Chamadas digitadas ou coladas são resolvidas antes das rotas de prompt, imagem
+e Estúdio. Nome completo, ID, palavra-chave ou nome com versão têm de identificar
+uma única opção; nomes ambíguos ou desconhecidos recebem uma mensagem específica.
+Não há mais uma etapa manual obrigatória de vinculação quando o cadastro é
+inequívoco. A resolução cria o snapshot com descrições e referências, preservando
+as cópias já salvas no projeto. Chamadas de estilo são rejeitadas com orientação
+para usar o campo próprio. A detecção e o autocomplete não consultam IA.
+
+No campo de instruções, **Ctrl+Enter** aciona **Prompt + Imagem** e
+**Ctrl+Shift+Enter** aciona **Regerar Prompt** da própria cartela. Os atalhos
+confirmam o texto atual, impedem propagação para o atalho global e ignoram
+repetição de tecla e composição de texto. `instructionEditor.ts` calcula a
+posição do popup considerando cursor, rolagem e redimensionamento do campo.
+
+Se o Estúdio AI estiver fechado quando a geração terminar, a imagem recebida
+torna-se a imagem ativa da cartela. A aplicação passa pelo histórico de imagens,
+Desfazer e salvamento normais, preservando alterações feitas em outros campos
+durante a espera. Com o Estúdio aberto, permanece a comparação Antes/Depois.
+Trocar de projeto cancela a operação para evitar aplicar o resultado em outro
+documento. Os testes cobrem conclusão em segundo plano, edições concorrentes,
+histórico, cancelamento, resolução dos nomes e atalhos; a UI também foi conferida
+em uma página isolada, sem gerar imagens pagas.
+
 *Fim do documento de handover.*

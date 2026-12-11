@@ -39,6 +39,12 @@ import { motion, AnimatePresence } from "motion/react";
 import ProjectSaveMenu from "./components/ProjectSaveMenu";
 import ProjectOpenMenu from "./components/ProjectOpenMenu";
 import OpenAiTranscriptionModelRadios from "./components/OpenAiTranscriptionModelRadios";
+import LibrarySettings from "./components/LibrarySettings";
+import { useLibrary } from "./lib/useLibrary";
+import { appendAssetContinuity, mergeAssetBindings, suggestSceneAssets } from "./lib/sceneAssets";
+import type { SceneAssetRef } from "./lib/libraryTypes";
+import { prepareSceneAssets, requestAssetRefs, snapshotAsset } from "./lib/assetImages";
+import { changeStudioBackground, collectStudioVersions } from "./lib/studioVersions";
 import { useProjectPersistence, DocumentResult, DocumentLocation, documentRequest, isNetworkFetchError } from "./lib/useProjectPersistence";
 
 function setLocalStorageItemSafely(key: string, value: string): void {
@@ -364,6 +370,9 @@ export default function App() {
     }
   }, [artisticStyles]);
 
+  const library = useLibrary(artisticStyles, setArtisticStyles);
+  const [autoApplyAssetSuggestions, setAutoApplyAssetSuggestions] = useState(false);
+
   const [localCacheEnabled, setLocalCacheEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("ethos_local_cache_enabled");
@@ -388,15 +397,9 @@ export default function App() {
   const [history, setHistory] = useState<StoryboardScene[][]>([]);
   const [redoStack, setRedoStack] = useState<StoryboardScene[][]>([]);
 
-  // Lightweight snapshot sanitizer for undo/redo history to prevent RAM bloat
+  // Immutable image references can be shared by Undo snapshots without truncating version history.
   const sanitizeSnapshot = (sceneList: StoryboardScene[]): StoryboardScene[] => {
-    return sceneList.map((s) => {
-      const copy = { ...s };
-      if (Array.isArray(copy.imageVersions)) {
-        copy.imageVersions = copy.imageVersions.slice(0, 4);
-      }
-      return copy;
-    });
+    return sceneList.map(s => ({ ...s }));
   };
 
   // Push current scenes to undo history stack right before modifications (capped at 12 steps)
@@ -956,7 +959,6 @@ export default function App() {
   const [isConnectionMode, setIsConnectionMode] = useState(false);
   const [selectedSceneIdsForConnection, setSelectedSceneIdsForConnection] = useState<string[]>([]);
   const [selectedConnectionGroupId, setSelectedConnectionGroupId] = useState("group-1");
-  const [selectedStyleTab, setSelectedStyleTab] = useState<string>("caravaggio");
   const [showEmptyScenesSubMenu, setShowEmptyScenesSubMenu] = useState(false);
   const [batchSelectedPromptModel, setBatchSelectedPromptModel] = useState<string>(() => {
     return localStorage.getItem("ethos_batch_prompt_model") || "gemini-3.5-flash";
@@ -2841,12 +2843,13 @@ Output MUST be valid JSON only, matching this schema exactly:
   // Update specific fields of a scene, dynamically tracking prompt modifications and image version histories
   const handleUpdateScene = (
     id: string,
-    fields: Partial<StoryboardScene>,
+    fieldsOrFactory: Partial<StoryboardScene> | ((scene: StoryboardScene) => Partial<StoryboardScene>),
     isEventAutosaveTrigger = false,
-    versionMetadata?: { prompt?: string }
+    versionMetadata?: { prompt?: string; assetRefsUsed?: SceneAssetRef[]; baseImageUrl?: string }
   ) => {
     const scene = scenes.find(s => s.id === id);
     if (!scene) return;
+    const fields = typeof fieldsOrFactory === "function" ? fieldsOrFactory(scene) : fieldsOrFactory;
 
     const hasOwn = (key: keyof StoryboardScene) => Object.prototype.hasOwnProperty.call(fields, key);
 
@@ -2865,6 +2868,8 @@ Output MUST be valid JSON only, matching this schema exactly:
 
     // Only push to history if a user-edited text field, guideline (including explicit removal via undefined), or image URL actually changed value
     const isUserEdit =
+      (hasOwn("assetRefs") && fields.assetRefs !== scene.assetRefs) ||
+      (hasOwn("assetReferenceMode") && fields.assetReferenceMode !== scene.assetReferenceMode) ||
       (hasOwn("text") && fields.text !== scene.text) ||
       (hasOwn("prompt") && fields.prompt !== scene.prompt) ||
       (hasOwn("description") && fields.description !== scene.description) ||
@@ -2876,7 +2881,7 @@ Output MUST be valid JSON only, matching this schema exactly:
     }
 
     // Calculate updated image versions and letters
-    let currentCount = scene.imageCount !== undefined ? scene.imageCount : 0;
+    let currentCount = Math.max(scene.imageCount || 0, fields.imageCount || 0, (fields.imageVersions || scene.imageVersions || []).length);
     let updatedVersions = fields.imageVersions !== undefined ? fields.imageVersions : (scene.imageVersions || []);
 
     // Ensure existing versions have letters
@@ -2930,6 +2935,8 @@ Output MUST be valid JSON only, matching this schema exactly:
       newLetter = letter;
       currentCount += 1;
       const newVersion = {
+        baseImageUrl: versionMetadata?.baseImageUrl,
+        assetRefsUsed: structuredClone(versionMetadata?.assetRefsUsed || fields.assetRefs || scene.assetRefs || []),
         id: Math.random().toString(36).substring(2, 9),
         url: fields.generatedImageUrl,
         timestamp: new Date().toLocaleTimeString(),
@@ -2941,9 +2948,8 @@ Output MUST be valid JSON only, matching this schema exactly:
         letter: letter,
         chatHistory: fields.chatHistory || []
       };
-      updatedVersions = [newVersion, ...updatedVersions].slice(0, 6);
+      updatedVersions = [newVersion, ...updatedVersions];
     } else if (fields.generatedImageUrl) {
-      updatedVersions = updatedVersions.slice(0, 6);
       const matchedNew = updatedVersions.find(v => isSameImage(v.url, fields.generatedImageUrl));
       if (matchedNew?.letter) {
         newLetter = matchedNew.letter;
@@ -3028,6 +3034,7 @@ Output MUST be valid JSON only, matching this schema exactly:
       const nextScenes = prev.map((s) => {
         if (s.id === id) {
           const isPromptChanging = fields.prompt !== undefined && fields.prompt !== s.prompt;
+          const isAssetsChanging = (hasOwn("assetRefs") && fields.assetRefs !== s.assetRefs) || (hasOwn("assetReferenceMode") && fields.assetReferenceMode !== s.assetReferenceMode);
           const isGuidelinesChangingOnEmpty =
             ((hasOwn("generationGuidelines") && (fields.generationGuidelines ?? "") !== (s.generationGuidelines ?? "")) ||
               (hasOwn("globalGenerationGuidelines") && (fields.globalGenerationGuidelines ?? "") !== (s.globalGenerationGuidelines ?? ""))) &&
@@ -3037,7 +3044,7 @@ Output MUST be valid JSON only, matching this schema exactly:
             ...fields,
             imageVersions: updatedVersions,
             imageCount: currentCount,
-            isPromptModified: isPromptChanging
+            isPromptModified: isPromptChanging || isAssetsChanging
               ? true
               : (fields.isPromptModified !== undefined
                   ? fields.isPromptModified
@@ -3085,6 +3092,9 @@ Output MUST be valid JSON only, matching this schema exactly:
   const markerOpControllersRef = React.useRef<Map<string, ReturnType<typeof createQueueOperationController>>>(new Map());
   const [markerGeneratingScenes, setMarkerGeneratingScenes] = useState<Record<string, boolean>>({});
   const [markerErrors, setMarkerErrors] = useState<Record<string, string>>({});
+  // Background jobs must apply against the latest scene, including edits made while waiting.
+  const markerUpdateSceneRef = React.useRef(handleUpdateScene);
+  markerUpdateSceneRef.current = handleUpdateScene;
 
   const cancelAllMarkerOps = () => {
     markerOpControllersRef.current.forEach((ctrl) => ctrl.cancelAll());
@@ -3143,7 +3153,11 @@ Output MUST be valid JSON only, matching this schema exactly:
     };
 
     try {
-      const sceneSnapshot = scenes.find((s) => s.id === sceneId);
+      const originalScene = scenes.find((s) => s.id === sceneId);
+      const prepared = await prepareSceneAssets(originalScene?.generationGuidelines || "", originalScene?.assetRefs, library.state?.entries);
+      if (!controller.isCurrent(op.token)) return;
+      const sceneSnapshot = { ...originalScene, ...prepared };
+      if (prepared.assetRefs !== originalScene?.assetRefs || prepared.generationGuidelines !== (originalScene?.generationGuidelines || "")) handleUpdateScene(sceneId, prepared);
       const requestBaseImageUrl = await resolveIdbIfNeeded(payload.baseImageUrl);
 
       const resolvedGeneralRefs: VisualReferenceImage[] = [];
@@ -3210,6 +3224,7 @@ Output MUST be valid JSON only, matching this schema exactly:
             },
             body: JSON.stringify({
               sceneText: sceneSnapshot?.text || "",
+              assetRefs: await requestAssetRefs(sceneSnapshot?.assetRefs, false),
               chatHistory: (sceneSnapshot?.chatHistory || []).slice(-6),
               userMessage: payload.generalPrompt.trim(),
               currentDescription: sceneSnapshot?.description || "",
@@ -3271,6 +3286,7 @@ Output MUST be valid JSON only, matching this schema exactly:
         },
         body: JSON.stringify({
           prompt: effectivePrompt,
+          assetRefs: await requestAssetRefs(sceneSnapshot?.assetRefs, sceneSnapshot?.assetReferenceMode !== "text"),
           model: payload.model || "nano_banana",
           referenceImages: referenceManifest.map((item) => ({
             url: item.url,
@@ -3317,18 +3333,17 @@ Output MUST be valid JSON only, matching this schema exactly:
       const timestamp = new Date().toLocaleTimeString();
       const candidateId = `cand-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      // Store result ONLY as candidate (and in chat history) — NEVER auto-replace scene.generatedImageUrl!
-      // Preserve current user draft (including an intentionally cleared `[]` annotations list!).
-      setScenes((prev) => {
-        const nextScenes = prev.map((s) => {
-          if (s.id !== sceneId) return s;
-
+      const applyInBackground = activeStudioSceneIdRef.current !== sceneId;
+      // Record against the current scene so edits made while the request ran survive.
+      const resultFields = (s: StoryboardScene): Partial<StoryboardScene> => {
           const candidateObj = {
+            baseImageUrl: payload.baseImageUrl,
             id: candidateId,
             url: finalCandidateUrl,
             model: payload.model,
             engineName: data.metadata?.engineName || payload.model,
-            promptUsed: effectivePrompt,
+            promptUsed: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, sceneSnapshot?.assetRefs),
+            assetRefsUsed: structuredClone(sceneSnapshot?.assetRefs || []),
             descriptionUsed: refinedDescription,
             reasoning: directorReasoning,
             timestamp,
@@ -3339,8 +3354,7 @@ Output MUST be valid JSON only, matching this schema exactly:
           };
 
           const existingDraft = s.visualMarkerDraft;
-          const isStudioOpenForThisScene =
-            typeof activeStudioSceneIdRef === "undefined" || activeStudioSceneIdRef.current === sceneId;
+          const isStudioOpenForThisScene = !applyInBackground;
           const draftMatchesOrigin =
             !existingDraft ||
             !existingDraft.baseImage?.url ||
@@ -3361,7 +3375,7 @@ Output MUST be valid JSON only, matching this schema exactly:
                 preserveRest: existingDraft ? existingDraft.preserveRest : payload.preserveRest,
                 generalPrompt: existingDraft ? (existingDraft.generalPrompt ?? "") : payload.generalPrompt,
                 generalReferences: existingDraft ? (existingDraft.generalReferences || []) : payload.generalReferences,
-                // If Studio is open on this scene, show candidate in comparator immediately; if closed via Esc, keep it in unappliedAttempts so reopening stays on original base!
+                // The open Studio keeps its comparator; a closed Studio applies the result below.
                 candidate: isStudioOpenForThisScene ? candidateObj : undefined,
                 unappliedAttempts: nextUnappliedAttempts,
                 updatedAt: new Date().toISOString(),
@@ -3381,11 +3395,12 @@ Output MUST be valid JSON only, matching this schema exactly:
           const markerHistoryMsg = {
             id: `msg-studio-${Date.now()}`,
             role: "assistant" as const,
-            text: `🎯 Candidato gerado no Estúdio AI (${summaryParts.join(" + ") || "edição visual"}). Compare Antes/Depois e aplique via '✓ Usar na Cena'.`,
+            text: applyInBackground ? `✓ Imagem gerada no Estúdio AI e aplicada à cartela (${summaryParts.join(" + ") || "edição visual"}).` : `🎯 Candidato gerado no Estúdio AI (${summaryParts.join(" + ") || "edição visual"}). Compare Antes/Depois e aplique via '✓ Usar na Cena'.`,
             reasoning: directorReasoning,
             imageUrl: finalCandidateUrl,
             model: payload.model,
-            promptUsed: effectivePrompt,
+            promptUsed: candidateObj.promptUsed,
+            assetRefsUsed: candidateObj.assetRefsUsed,
             descriptionUsed: refinedDescription,
             annotationsUsed: payload.annotations,
             baseImageUrl: payload.baseImageUrl,
@@ -3402,20 +3417,40 @@ Output MUST be valid JSON only, matching this schema exactly:
               : v
           );
 
+          const completeVersions = collectStudioVersions({ ...s, imageVersions: nextImageVersions, chatHistory: nextChatHistory, visualMarkerDraft: nextDraft });
           return {
-            ...s,
             visualMarkerDraft: nextDraft,
             chatHistory: nextChatHistory,
-            imageVersions: nextImageVersions,
+            imageVersions: completeVersions,
+            imageCount: Math.max(s.imageCount || 0, completeVersions.length),
           };
+      };
+      if (applyInBackground) {
+        markerUpdateSceneRef.current(sceneId, current => {
+          const fields = resultFields(current);
+          const approved = markAttemptApprovedInDraft(fields.visualMarkerDraft, finalCandidateUrl);
+          return { ...fields, generatedImageUrl: finalCandidateUrl, selectedModel: payload.model,
+            engineName: data.metadata?.engineName || payload.model, renderStatus: "completed", renderError: undefined,
+            disableImageStatus: false,
+            isPromptModified: current.prompt !== sceneSnapshot.prompt
+              || current.generationGuidelines !== sceneSnapshot.generationGuidelines
+              || current.assetReferenceMode !== sceneSnapshot.assetReferenceMode
+              || JSON.stringify(current.assetRefs || []) !== JSON.stringify(sceneSnapshot.assetRefs || [])
+              ? current.isPromptModified : false,
+            visualMarkerDraft: { ...changeStudioBackground(approved, finalCandidateUrl), unappliedAttempts: approved?.unappliedAttempts || [] },
+          };
+        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, sceneSnapshot.assetRefs), assetRefsUsed: sceneSnapshot.assetRefs, baseImageUrl: payload.baseImageUrl });
+      } else {
+        setScenes(prev => {
+          const nextScenes = prev.map(s => s.id === sceneId ? { ...s, ...resultFields(s) } : s);
+          setTimeout(() => triggerAutosave(nextScenes), 0);
+          return nextScenes;
         });
-        setTimeout(() => triggerAutosave(nextScenes), 0);
-        return nextScenes;
-      });
+      }
 
       const sceneIdx = scenes.findIndex((s) => s.id === sceneId);
       const sceneNum = scenes[sceneIdx]?.sceneNumber || String(sceneIdx + 1).padStart(2, "0");
-      setNotification(`✓ Candidato do Estúdio AI pronto na cena #${sceneNum}! Compare Antes/Depois e aplique se desejar.`);
+      setNotification(applyInBackground ? `✓ Imagem do Estúdio AI aplicada à cena #${sceneNum}. A anterior continua no histórico.` : `✓ Candidato do Estúdio AI pronto na cena #${sceneNum}! Compare Antes/Depois e aplique se desejar.`);
     } catch (err: any) {
       if (!controller.isCurrent(op.token) || err?.name === "AbortError") {
         return;
@@ -3435,7 +3470,7 @@ Output MUST be valid JSON only, matching this schema exactly:
     }
   };
 
-  const handleApplyMarkerCandidate = (sceneId: string, explicitAttempt?: VisualStudioAttempt) => {
+  const handleApplyMarkerCandidate = (sceneId: string, explicitAttempt?: VisualStudioAttempt, latestDraft?: VisualMarkerDraft) => {
     const targetScene = scenes.find((s) => s.id === sceneId);
     const candidate = explicitAttempt
       ? {
@@ -3443,11 +3478,16 @@ Output MUST be valid JSON only, matching this schema exactly:
           model: explicitAttempt.model,
           engineName: explicitAttempt.engineName,
           promptUsed: explicitAttempt.promptUsed,
+          assetRefsUsed: explicitAttempt.assetRefsUsed,
+          baseImageUrl: explicitAttempt.baseImageUrl,
         }
-      : targetScene?.visualMarkerDraft?.candidate;
+      : (latestDraft || targetScene?.visualMarkerDraft)?.candidate;
     if (!targetScene || !candidate?.url) return;
 
-    const cleanedDraft = markAttemptApprovedInDraft(targetScene.visualMarkerDraft, candidate.url);
+    const sourceDraft = latestDraft || targetScene.visualMarkerDraft;
+    const rebasedDraft = changeStudioBackground(sourceDraft, candidate.url);
+    const cleanedDraft = markAttemptApprovedInDraft(rebasedDraft, candidate.url);
+    const versions = collectStudioVersions({ ...targetScene, visualMarkerDraft: sourceDraft });
 
     handleUpdateScene(
       sceneId,
@@ -3459,10 +3499,11 @@ Output MUST be valid JSON only, matching this schema exactly:
         renderError: undefined,
         disableImageStatus: false,
         isPromptModified: false,
+        imageVersions: versions,
         ...(cleanedDraft ? { visualMarkerDraft: cleanedDraft } : {}),
       },
       true,
-      { prompt: candidate.promptUsed || targetScene.prompt }
+      { prompt: candidate.promptUsed || targetScene.prompt, assetRefsUsed: candidate.assetRefsUsed, baseImageUrl: candidate.baseImageUrl }
     );
     setNotification("✓ Candidato do Estúdio AI aplicado como imagem ativa da cena!");
   };
@@ -3481,8 +3522,9 @@ Output MUST be valid JSON only, matching this schema exactly:
     const targetScene = scenes.find((s) => s.id === sceneId);
     const sourceDraft = latestDraft || targetScene?.visualMarkerDraft;
     if (!sourceDraft) return;
-    const restoredDraft = dismissStudioDraftWithoutApproval(sourceDraft);
-    handleUpdateScene(sceneId, { visualMarkerDraft: restoredDraft }, true);
+    const restoredDraft = changeStudioBackground(sourceDraft, targetScene?.generatedImageUrl || "");
+    const versions = collectStudioVersions({ ...targetScene, visualMarkerDraft: sourceDraft });
+    handleUpdateScene(sceneId, { visualMarkerDraft: restoredDraft, imageVersions: versions }, true);
   };
 
   useEffect(() => () => {
@@ -3556,10 +3598,24 @@ Output MUST be valid JSON only, matching this schema exactly:
         const matchedStyle = artisticStyles.find(s => s.id === resolvedStyleId);
         const stylePrompt = matchedStyle ? matchedStyle.prompt : "";
         const effectiveGlobalGuidelines = resolveEffectiveGlobalGuidelines(nextToGenerate);
-        const effectiveGuidelines = mergeSceneAndGlobalGuidelines(
-          nextToGenerate.generationGuidelines,
+        const prepared = await prepareSceneAssets(nextToGenerate.generationGuidelines || "", nextToGenerate.assetRefs, library.state?.entries);
+        if (!promptOpControllerRef.current.isCurrent(promptOp.token)) return;
+        let activeAssetRefs = prepared.assetRefs;
+        let activeAssetGuidelines = prepared.generationGuidelines;
+        if (autoApplyAssetSuggestions) {
+          const suggested = suggestSceneAssets(`${nextToGenerate.text}\n${nextToGenerate.generationGuidelines || ""}\n${effectiveGlobalGuidelines}`, library.state?.entries || [], activeAssetRefs).filter(v => !v.ambiguous);
+          for (const suggestion of suggested) {
+            if (activeAssetRefs.length >= 24) break;
+            const ref = await snapshotAsset(suggestion.record, suggestion.versionId, activeAssetRefs);
+            if (!promptOpControllerRef.current.isCurrent(promptOp.token)) return;
+            activeAssetRefs = [...activeAssetRefs, ref]; activeAssetGuidelines += ` @${ref.mention}`;
+          }
+        }
+        if (activeAssetRefs !== nextToGenerate.assetRefs || activeAssetGuidelines !== (nextToGenerate.generationGuidelines || "")) handleUpdateScene(nextToGenerate.id, { assetRefs: activeAssetRefs, generationGuidelines: activeAssetGuidelines.trim() });
+        const effectiveGuidelines = appendAssetContinuity(mergeSceneAndGlobalGuidelines(
+          activeAssetGuidelines,
           effectiveGlobalGuidelines
-        );
+        ), activeAssetRefs);
 
         const isOllama = promptRouting.provider === "ollama";
 
@@ -3659,6 +3715,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               currentDescription: nextToGenerate.description,
               currentPrompt: nextToGenerate.prompt,
               generationGuidelines: effectiveGuidelines,
+              assetRefs: await requestAssetRefs(activeAssetRefs, false),
               sceneStylePreference: nextToGenerate.sceneStylePreference || "auto",
               promptAiModel: promptRouting.provider === "openai" ? `openai:${promptRouting.model}` : promptRouting.model,
               promptTargetTool: nextToGenerate.promptTargetTool || "Nano Banana",
@@ -3719,7 +3776,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     };
 
     runGeneratePrompt();
-  }, [scenes, customApiKey, stylePreference, artisticStyles, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId]);
+  }, [scenes, customApiKey, stylePreference, artisticStyles, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId, autoApplyAssetSuggestions, library.state]);
 
   // Cancel a pending (queued) prompt generation; if already generating at the AI provider, let it finish so work isn't wasted (suppressing follow-up image chaining)
   const handleCancelPromptQueue = (sceneId: string) => {
@@ -3774,6 +3831,10 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     const runRender = async () => {
       try {
         let effectiveImagePrompt = nextToRender.prompt;
+        const prepared = await prepareSceneAssets(nextToRender.generationGuidelines || "", nextToRender.assetRefs, library.state?.entries);
+        if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
+        const renderAssetRefs = prepared.assetRefs;
+        if (renderAssetRefs !== nextToRender.assetRefs || prepared.generationGuidelines !== (nextToRender.generationGuidelines || "")) handleUpdateScene(nextToRender.id, prepared);
         if (nextToRender.applyDirectivesOnRender) {
           const activeStyle =
             nextToRender.sceneStylePreference && nextToRender.sceneStylePreference !== "auto"
@@ -3812,6 +3873,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           },
           body: JSON.stringify({
             prompt: effectiveImagePrompt,
+            assetRefs: await requestAssetRefs(renderAssetRefs, nextToRender.assetReferenceMode !== "text"),
             model: nextToRender.selectedModel || "nano_banana",
             visualInstructionImage: nextToRender.visualInstructionImage,
             customApiKey
@@ -3882,7 +3944,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           batchStyleOverrideApplied: undefined,
           pendingBatchGuidelines: undefined,
           isPromptModified: false
-        }, true, { prompt: effectiveImagePrompt });
+        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectiveImagePrompt, renderAssetRefs), assetRefsUsed: renderAssetRefs });
       } catch (err: any) {
         if (!renderOpControllerRef.current.isCurrent(renderOp.token) || err?.name === "AbortError") {
           return;
@@ -3903,7 +3965,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     };
 
     runRender();
-  }, [scenes, customApiKey, openAiKey, openAiDalleModel, projectFolder, stylePreference, artisticStyles, activeRenderId]);
+  }, [scenes, customApiKey, openAiKey, openAiDalleModel, projectFolder, stylePreference, artisticStyles, activeRenderId, library.state]);
 
   // Self-healing effect for orphaned queue states ("generating" or "rendering" but no active process lock)
   useEffect(() => {
@@ -4294,6 +4356,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       prompt: effectiveDraft.prompt || "",
       sceneNumber: scene1Num,
       generationGuidelines: originalScene.generationGuidelines || "",
+      assetRefs: structuredClone(originalScene.assetRefs || []),
+      assetReferenceMode: originalScene.assetReferenceMode,
       globalGenerationGuidelines: originalScene.globalGenerationGuidelines,
       sceneStylePreference: originalScene.sceneStylePreference || "auto",
       promptAiModel: originalScene.promptAiModel || "gemini-3.5-flash",
@@ -4324,6 +4388,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       prompt: effectiveDraft.prompt || "Aguardando novo prompt de imagem para a cena dividida...",
       sceneNumber: scene2Num,
       generationGuidelines: originalScene.generationGuidelines || "",
+      assetRefs: structuredClone(originalScene.assetRefs || []),
+      assetReferenceMode: originalScene.assetReferenceMode,
       globalGenerationGuidelines: originalScene.globalGenerationGuidelines,
       sceneStylePreference: originalScene.sceneStylePreference || "auto",
       promptAiModel: originalScene.promptAiModel || "gemini-3.5-flash",
@@ -4414,7 +4480,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       description: mergedDescription,
       prompt: mergedPrompt,
       sceneNumber: num1,
-      generationGuidelines: current.generationGuidelines || next.generationGuidelines || "",
+      ...mergeAssetBindings(current, next),
+      assetReferenceMode: current.assetReferenceMode || next.assetReferenceMode,
       globalGenerationGuidelines: current.globalGenerationGuidelines || next.globalGenerationGuidelines,
       sceneStylePreference: current.sceneStylePreference || next.sceneStylePreference || "auto",
       promptAiModel: current.promptAiModel || next.promptAiModel || "gemini-3.5-flash",
@@ -6657,6 +6724,10 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       </div>
 
                       {/* Block 4: Ferramenta de Destino */}
+                      <label className="flex items-start gap-2 text-xs text-stone-400 p-2 border border-[#333] rounded">
+                        <input type="checkbox" checked={autoApplyAssetSuggestions} onChange={e => setAutoApplyAssetSuggestions(e.target.checked)} />
+                        Aplicar sugestões do acervo ao gerar prompts (nomes e palavras-chave; sem custo de IA)
+                      </label>
                       <div className="space-y-1">
                         <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block">
                           Ferramenta de Destino
@@ -7614,161 +7685,10 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                 </div>
               </div>
 
-              {/* Estilos Artísticos Panel (Subido para abaixo de Conexões) */}
-              <div className="bg-[#161616] border border-[#333] rounded-lg p-5 space-y-4">
-                <div className="flex items-center justify-between border-b border-[#333] pb-3">
-                  <div className="flex items-center gap-2">
-                    <Cpu size={14} className="text-[#D4AF37]" />
-                    <h3 className="text-xs font-mono font-bold tracking-widest uppercase text-[#D4AF37]">
-                      Estilos Artísticos
-                    </h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const newId = `custom_style_${Date.now()}`;
-                      const newStyle: ArtisticStyle = {
-                        id: newId,
-                        name: "Novo Estilo",
-                        prompt: "Style: [Descreva o estilo artístico aqui]",
-                        autoDetectKeywords: ""
-                      };
-                      setArtisticStyles([...artisticStyles, newStyle]);
-                      setSelectedStyleTab(newId);
-                      setNotification("✓ Novo estilo criado com sucesso!");
-                    }}
-                    className="px-2.5 py-1 border border-[#D4AF37]/35 bg-[#D4AF37]/10 hover:bg-[#D4AF37] hover:text-black text-[#D4AF37] text-[10px] uppercase font-mono rounded transition-all cursor-pointer flex items-center gap-1"
-                  >
-                    <Plus size={10} />
-                    <span>Novo Estilo</span>
-                  </button>
-                </div>
+              <LibrarySettings state={library.state} loadError={library.error} adopt={library.adopt} reload={library.reload} defaultStyles={DEFAULT_ARTISTIC_STYLES}
+                draftStore={library.settingsDraft} legacyStyles={library.legacyStyles} resolveLegacyStyle={library.resolveLegacyStyle}
+                imageModels={enabledImageModels} geminiKey={customApiKey} openAiKey={openAiKey} defaultOpenAiModel={openAiDalleModel} />
 
-                {/* Vertical Side Tabs Layout */}
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 min-h-[220px]">
-                  {/* Left Side: Style Tabs List */}
-                  <div className="sm:col-span-4 border-r border-[#2c2c2c] pr-2 space-y-1 max-h-[260px] overflow-y-auto">
-                    {artisticStyles.map((style) => (
-                      <button
-                        key={style.id}
-                        type="button"
-                        onClick={() => setSelectedStyleTab(style.id)}
-                        className={`w-full text-left px-2.5 py-1.5 rounded text-[11px] font-mono transition-all truncate flex items-center justify-between cursor-pointer ${
-                          (selectedStyleTab === style.id || (!selectedStyleTab && style.id === artisticStyles[0]?.id))
-                            ? "bg-[#D4AF37] text-black font-bold shadow-sm"
-                            : "text-stone-300 hover:bg-[#222] hover:text-white"
-                        }`}
-                      >
-                        <span className="truncate">{style.name}</span>
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Right Side: Editable Panel for Selected Style */}
-                  <div className="sm:col-span-8 space-y-3 pl-1">
-                    {(() => {
-                      const activeStyle = artisticStyles.find(s => s.id === selectedStyleTab) || artisticStyles[0];
-                      if (!activeStyle) return <div className="text-xs text-zinc-500 font-mono">Nenhum estilo selecionado.</div>;
-
-                      return (
-                        <>
-                          <div className="flex items-center justify-between">
-                            <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono">
-                              Nome do Estilo
-                            </label>
-                            {activeStyle.id !== "caravaggio" && activeStyle.id !== "urban_realism" && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const updated = artisticStyles.filter(s => s.id !== activeStyle.id);
-                                  setArtisticStyles(updated);
-                                  setSelectedStyleTab(updated[0]?.id || "");
-                                  setNotification("Estilo removido com sucesso.");
-                                }}
-                                className="text-rose-400 hover:text-rose-300 text-[10px] font-mono flex items-center gap-1 cursor-pointer"
-                              >
-                                <Trash2 size={11} />
-                                Excluir
-                              </button>
-                            )}
-                          </div>
-                          <input
-                            type="text"
-                            value={activeStyle.name}
-                            onChange={(e) => {
-                              setArtisticStyles(artisticStyles.map(s => s.id === activeStyle.id ? { ...s, name: e.target.value } : s));
-                            }}
-                            className="w-full bg-[#0a0a0a] border border-[#333] rounded px-2.5 py-1 text-xs font-serif text-[#D4AF37] focus:border-[#D4AF37] focus:outline-none"
-                          />
-
-                          <div>
-                            <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block mb-1">
-                              Prompt de Diretriz Artística
-                            </label>
-                            <textarea
-                              rows={3}
-                              value={activeStyle.prompt}
-                              onChange={(e) => {
-                                setArtisticStyles(artisticStyles.map(s => s.id === activeStyle.id ? { ...s, prompt: e.target.value } : s));
-                              }}
-                              className="w-full bg-[#0a0a0a] border border-[#333] rounded px-2.5 py-1.5 text-xs text-stone-200 focus:border-[#D4AF37] focus:outline-none font-sans leading-relaxed resize-y"
-                              placeholder="Descreva as diretrizes visuais e iluminação deste estilo..."
-                            />
-                          </div>
-
-                          <div>
-                            <label className="text-[9px] uppercase tracking-wider text-slate-400 font-mono block mb-1">
-                              Detecção Contextual / Keywords
-                            </label>
-                            <input
-                              type="text"
-                              value={activeStyle.autoDetectKeywords || ""}
-                              onChange={(e) => {
-                                setArtisticStyles(artisticStyles.map(s => s.id === activeStyle.id ? { ...s, autoDetectKeywords: e.target.value } : s));
-                              }}
-                              className="w-full bg-[#0a0a0a] border border-[#333] rounded px-2.5 py-1.5 text-xs font-mono text-stone-300 focus:border-[#D4AF37] focus:outline-none"
-                              placeholder="ex: favela, cristo, iluminação dramática"
-                            />
-                          </div>
-
-                          {/* Save & Restore Buttons */}
-                          <div className="flex items-center justify-between pt-2 border-t border-[#222]">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                try {
-                                  const serialized = JSON.stringify(artisticStyles);
-                                  localStorage.setItem("ethos_artistic_styles", serialized);
-                                  localStorage.setItem("ethos_storyboard_artistic_styles", serialized);
-                                } catch (e) {}
-                                setNotification("✓ Estilos Artísticos salvos com sucesso!");
-                              }}
-                              className="px-3 py-1.5 bg-[#D4AF37] hover:bg-white text-black text-[10px] uppercase font-mono font-bold rounded transition-all cursor-pointer flex items-center gap-1.5"
-                            >
-                              <Save size={11} />
-                              <span>Salvar Estilos</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (window.confirm("Restaurar estilos padrão de fábrica?")) {
-                                  setArtisticStyles(DEFAULT_ARTISTIC_STYLES);
-                                  setSelectedStyleTab(DEFAULT_ARTISTIC_STYLES[0].id);
-                                  setNotification("✓ Estilos padrões restaurados.");
-                                }
-                              }}
-                              className="text-[9px] text-stone-500 hover:text-stone-300 underline font-mono cursor-pointer"
-                            >
-                              Restaurar Estilos Padrão
-                            </button>
-                          </div>
-                        </>
-                      );
-                    })()}
-                  </div>
-                </div>
-              </div>
             </div>
 
             {/* Right Hand: Storage, Backups and Project Info Section */}
@@ -8452,9 +8372,12 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       isStudioOpen={activeStudioSceneId === scene.id}
                       onOpenStudio={() => {
                         setFocusedSceneId(scene.id);
+                        const versions = collectStudioVersions(scene, sessionImageArchive);
+                        handleUpdateScene(scene.id, { imageVersions: versions, imageCount: Math.max(scene.imageCount || 0, versions.length), visualMarkerDraft: changeStudioBackground(scene.visualMarkerDraft, scene.generatedImageUrl || "") }, true);
+                        activeStudioSceneIdRef.current = scene.id;
                         setActiveStudioSceneId(scene.id);
                       }}
-                      onCloseStudio={() => setActiveStudioSceneId(null)}
+                      onCloseStudio={() => { activeStudioSceneIdRef.current = null; setActiveStudioSceneId(null); }}
                       stylePreference={stylePreference}
                       customApiKey={customApiKey}
                       openAiKey={openAiKey}
@@ -8479,6 +8402,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       enabledImageModels={enabledImageModels}
                       audioNarrationUrl={audioNarrationUrl}
                       artisticStyles={artisticStyles}
+                      libraryEntries={library.state?.entries || []}
+                      onLibrarySaved={library.reload}
                       fps={24}
                       isMarkerGenerating={Boolean(markerGeneratingScenes[scene.id])}
                       markerError={markerErrors[scene.id]}

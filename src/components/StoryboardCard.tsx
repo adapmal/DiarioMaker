@@ -9,6 +9,12 @@ import { secondsToSMPTE, formatDuration, formatShortTimecode, parseShortTimecode
 import { resolvePromptModelRouting } from "../lib/batchGenerationUtils";
 import { createCleanMarkerDraft } from "../lib/visualAnnotations";
 import StudioVisualMarker, { type UnifiedStudioGeneratePayload } from "./StudioVisualMarker";
+import SceneAssetInstructions from "./SceneAssetInstructions";
+import SaveImageToLibrary from "./SaveImageToLibrary";
+import type { LocalLibraryEntry, SceneAssetRef, LibraryState, LibraryImage } from "../lib/libraryTypes";
+import { appendAssetContinuity } from "../lib/sceneAssets";
+import { cacheAssetImage, imageDataUrl, prepareSceneAssets, requestAssetRefs } from "../lib/assetImages";
+import { libraryRequest } from "../lib/useLibrary";
 import {
   reconcileManualEditSession,
   resolveEditSessionConflicts,
@@ -112,6 +118,8 @@ interface StoryboardCardProps {
   enabledImageModels?: string[];
   audioNarrationUrl?: string;
   artisticStyles?: ArtisticStyle[];
+  libraryEntries?: LocalLibraryEntry[];
+  onLibrarySaved?: () => Promise<void>;
   fps?: number;
   isMarkerGenerating?: boolean;
   markerError?: string;
@@ -120,7 +128,7 @@ interface StoryboardCardProps {
     sceneId: string,
     payload: UnifiedStudioGeneratePayload
   ) => Promise<void> | void;
-  onApplyMarkerCandidate?: (sceneId: string, explicitAttempt?: VisualStudioAttempt) => void;
+  onApplyMarkerCandidate?: (sceneId: string, explicitAttempt?: VisualStudioAttempt, latestDraft?: VisualMarkerDraft) => void;
   onContinueEditingMarkerCandidate?: (sceneId: string) => void;
   onDismissStudioDraft?: (sceneId: string, latestDraft?: VisualMarkerDraft) => void;
 }
@@ -259,6 +267,8 @@ function StoryboardCardComponent({
   enabledImageModels = ["nano_banana", "nano_banana_pro", "nano_banana_2", "chatgpt_dalle3"],
   audioNarrationUrl,
   artisticStyles = [],
+  libraryEntries = [],
+  onLibrarySaved,
   fps = 24,
   isMarkerGenerating = false,
   markerError,
@@ -387,6 +397,30 @@ function StoryboardCardComponent({
 
   // New scene-specific parameters (independent of the manual narration/description/prompt edit session)
   const [localGuidelines, setLocalGuidelines] = useState(scene.generationGuidelines || "");
+  const [assetPanelRequest, setAssetPanelRequest] = useState(0);
+  const commitSceneAssets = (text: string, refs: SceneAssetRef[]) => {
+    if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
+    setLocalGuidelines(text); lastSyncedGuidelinesRef.current = text;
+    if (text !== (scene.generationGuidelines || "") || JSON.stringify(refs) !== JSON.stringify(scene.assetRefs || [])) onUpdate(scene.id, { generationGuidelines: text, assetRefs: refs });
+  };
+  const saveSceneAssetToLibrary = async (ref: SceneAssetRef, suppliedName?: string) => {
+    const name = suppliedName || window.prompt("Nome do novo verbete no acervo", `${ref.name} — cena ${scene.sceneNumber || index + 1}`)?.trim();
+    if (!name) throw new Error("Criação cancelada.");
+    if (ref.referenceImages.length + ref.overrides.referenceImages.length > 12) throw new Error("Selecione até 12 referências nesta cópia antes de salvar o novo verbete.");
+    const images: LibraryImage[] = [];
+    for (const image of [...ref.referenceImages, ...ref.overrides.referenceImages]) {
+      const uploaded = await libraryRequest<{ path: string }>("/images", { dataUrl: await imageDataUrl(image.url) });
+      images.push({ id: crypto.randomUUID(), name: image.name || "Referência da cena", purpose: image.purpose || "general", path: uploaded.path });
+    }
+    const version = ref.versionName ? { id: crypto.randomUUID(), name: ref.versionName, description: [ref.versionDescription, ref.overrides.instructions].filter(Boolean).join("\n"), keywords: [], referenceImages: images } : null;
+    const entry = { id: crypto.randomUUID(), kind: ref.kind, name, description: [ref.description, !version ? ref.overrides.instructions : ""].filter(Boolean).join("\n"), keywords: [],
+      versions: version ? [version] : [], ...(version ? { defaultVersionId: version.id } : { referenceImages: images }) };
+    await libraryRequest<LibraryState>("/entries", { entry, expectedRevision: null });
+    try { await libraryRequest("/publish-new", { ids: [entry.id] }); }
+    catch (err: any) { await onLibrarySaved?.(); return `Salvo no Local. Publicação global pendente: ${err.message}. Abra o Acervo para publicar depois.`; }
+    await onLibrarySaved?.();
+    return "Novo verbete salvo no Local e publicado no Global.";
+  };
   const lastSyncedGuidelinesRef = useRef(scene.generationGuidelines || "");
   const guidelinesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const commitGuidelines = (val: string) => {
@@ -823,14 +857,18 @@ function StoryboardCardComponent({
     setIsStudioGenerating(true);
     setStudioError(null);
     try {
+      const prepared = await prepareSceneAssets(localGuidelines, scene.assetRefs, libraryEntries);
+      commitSceneAssets(prepared.generationGuidelines, prepared.assetRefs);
       const response = await fetch("/api/storyboard/generate-image", {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
-          ...(customApiKey ? { "x-gemini-key": customApiKey } : {})
+          ...(customApiKey ? { "x-gemini-key": customApiKey } : {}),
+          ...(openAiKey ? { "x-openai-key": openAiKey } : {})
         },
         body: JSON.stringify({
           prompt: studioPrompt,
+          assetRefs: await requestAssetRefs(prepared.assetRefs, scene.assetReferenceMode !== "text"),
           model: selectedModel,
           visualInstructionImage: scene.visualInstructionImage,
           customApiKey
@@ -947,7 +985,7 @@ function StoryboardCardComponent({
   // Copy prompt to clipboard with temporary feedback status
   const handleCopyPrompt = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    const promptText = scene.prompt || localPrompt;
+    const promptText = appendAssetContinuity(scene.prompt || localPrompt, scene.assetRefs);
     if (!promptText) return;
     navigator.clipboard.writeText(promptText);
     setCopied(true);
@@ -1015,7 +1053,7 @@ Current Visual Description (to improve/change): "${scene.description || ""}"
 Current Image Prompt (to improve/change): "${scene.prompt || ""}"
 Styling Directive: ${styleGuidance}
 ${directionPrompt}
-${toolGuidance}${connectedContext}`;
+${toolGuidance}${connectedContext}\n${appendAssetContinuity("", scene.assetRefs)}`;
 
     const textToCopy = `=== INSTRUÇÃO DO SISTEMA (SYSTEM INSTRUCTION) ===
 ${systemInstruction}
@@ -1127,6 +1165,8 @@ ${userPromptText}`;
     let latestChatImageUrl = scene.generatedImageUrl;
 
     try {
+      const prepared = await prepareSceneAssets(localGuidelines, scene.assetRefs, libraryEntries);
+      commitSceneAssets(prepared.generationGuidelines, prepared.assetRefs);
       const chatRouting = resolvePromptModelRouting({
         scenePromptModel: selectedPromptModel,
         useOpenAiForPrompts,
@@ -1148,6 +1188,7 @@ ${userPromptText}`;
         },
         body: JSON.stringify({
           sceneText: scene.text,
+          assetRefs: await requestAssetRefs(prepared.assetRefs, false),
           chatHistory: currentHistory.slice(0, -1),
           userMessage: userMsgText,
           currentDescription: actualCurrentDescription,
@@ -1189,6 +1230,7 @@ ${userPromptText}`;
             prompt: editResult.newPrompt,
             model: selectedChatModel,
             visualInstructionImage: chatVisualInstructionImage || scene.visualInstructionImage,
+            assetRefs: await requestAssetRefs(prepared.assetRefs, scene.assetReferenceMode !== "text"),
             customApiKey
           })
         });
@@ -1227,11 +1269,12 @@ ${userPromptText}`;
       const finalHistory = [...currentHistory, assistantMsg];
 
       const newVersion = imgResult?.imageUrl ? {
+        assetRefsUsed: structuredClone(prepared.assetRefs),
         id: `version-${Date.now()}`,
         url: imgResult.imageUrl,
         model: selectedChatModel,
         timestamp: new Date().toLocaleTimeString(),
-        prompt: editResult.newPrompt,
+        prompt: imgResult.metadata?.promptUsed || appendAssetContinuity(editResult.newPrompt, prepared.assetRefs),
         description: editResult.newDescription,
         engineName: "Estúdio AI Conversacional",
         chatHistory: finalHistory
@@ -1964,6 +2007,7 @@ ${userPromptText}`;
 
               {scene.generatedImageUrl && (
                 <div className="flex items-center gap-1.5">
+                  <SaveImageToLibrary imageUrl={scene.generatedImageUrl} description={scene.description} onSave={saveSceneAssetToLibrary} />
                   <button
                     type="button"
                     onClick={handleDownloadImage}
@@ -2334,7 +2378,7 @@ ${userPromptText}`;
                     <div className="p-2 bg-rose-950/40 border border-rose-800/60 rounded text-[10px] text-rose-300 font-mono space-y-1 animate-fadeIn shrink-0">
                       <div className="font-bold flex items-center gap-1 text-rose-400">
                         <AlertTriangle size={12} className="shrink-0" />
-                        <span>⚠️ FALHA NA GERAÇÃO DO PROMPT NO MODELO SELECIONADO</span>
+                        <span>⚠️ NÃO FOI POSSÍVEL GERAR O PROMPT</span>
                       </div>
                       <p className="text-[9px] leading-relaxed text-rose-200">
                         {scene.promptError || "O modelo de IA selecionado não pôde concluir a geração do prompt."}
@@ -2371,9 +2415,7 @@ ${userPromptText}`;
                 <label className="text-[9px] uppercase tracking-wider text-[#D4AF37]/80 font-mono font-bold block">
                   Instruções para criação
                 </label>
-                <span className="text-[8px] text-zinc-500 font-mono uppercase sm:text-right">
-                  Ex: "mostrar pessoas medíocres no lugar de vencedores"
-                </span>
+                <button type="button" className="px-2.5 py-1 rounded border border-[#D4AF37]/45 bg-[#D4AF37]/10 text-[#D4AF37] hover:bg-[#D4AF37] hover:text-black text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer" onClick={() => { commitGuidelines(localGuidelines); setAssetPanelRequest(v => v + 1); }}>@ Elementos da cena</button>
               </div>
               
               {scene.globalGenerationGuidelines && scene.globalGenerationGuidelines.trim() && (
@@ -2397,31 +2439,21 @@ ${userPromptText}`;
               )}
 
               <div className="flex gap-2 items-stretch">
-                {/* Textarea covering full available width */}
-                <textarea
-                  value={localGuidelines}
-                  onChange={(e) => {
-                    const val = e.target.value;
+                <SceneAssetInstructions value={localGuidelines} sceneText={scene.text}
+                  openRequest={assetPanelRequest}
+                  contextText={`${scene.globalGenerationGuidelines || ""}\n${scene.prompt || ""}`}
+                  refs={scene.assetRefs || []} entries={libraryEntries} mode={scene.assetReferenceMode || "images"}
+                  onMode={mode => onUpdate(scene.id, { assetReferenceMode: mode })}
+                  onChange={val => {
                     setLocalGuidelines(val);
                     if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
-                    guidelinesSyncTimerRef.current = setTimeout(() => {
-                      commitGuidelines(val);
-                    }, 500);
+                    guidelinesSyncTimerRef.current = setTimeout(() => commitGuidelines(val), 500);
                   }}
-                  onBlur={(e) => {
-                    commitGuidelines(e.target.value);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.shiftKey) {
-                      e.preventDefault();
-                      if (!isRegenerating && !isQueued) {
-                        commitGuidelines(localGuidelines);
-                        onRegenerate(index);
-                      }
-                    }
-                  }}
-                   className="flex-1 h-[116px] bg-[#050505] border border-[#262626] focus:border-[#D4AF37]/45 hover:border-[#3a3a3a] rounded p-2.5 text-xs text-stone-200 placeholder-stone-600 focus:outline-[#D4AF37]/40 leading-relaxed resize-none transition-all"
-                  placeholder="Escreva aqui indicações sobre a direção do prompt que você está procurando (Ex: 'Quero justamente o contrário: mostrar pessoas comuns com feições exaustas e cansadas vivendo uma vida insossa, sem glórias ou propósitos artificiais')."
+                  onCommit={commitSceneAssets} onGenerate={andGenerateImage => { if (!isRegenerating && !isQueued) onRegenerate(index, andGenerateImage); }}
+                  onSaveToLibrary={saveSceneAssetToLibrary} hasImage={Boolean(scene.generatedImageUrl)}
+                  onCaptureImage={async ref => ({ ...ref, overrides: { ...ref.overrides, referenceImages: [...ref.overrides.referenceImages,
+                    { id: crypto.randomUUID(), name: `Cena ${scene.sceneNumber || index + 1}`, purpose: "identity", url: await cacheAssetImage(await imageDataUrl(scene.generatedImageUrl!)) }
+                  ] } })}
                 />
 
                 {/* Right block: Two generation buttons and Droplet */}
@@ -2437,7 +2469,7 @@ ${userPromptText}`;
                     className={`h-[35px] border border-[#D4AF37]/35 text-[#D4AF37] bg-black hover:bg-[#D4AF37]/10 text-[9px] uppercase tracking-wider transition-all flex items-center justify-center gap-1 cursor-pointer rounded px-1.5 ${
                       isRegenerating || isQueued ? "animate-pulse opacity-50 cursor-wait" : ""
                     }`}
-                    title="Gerar apenas o prompt (Sem criar a imagem)"
+                    title="Regerar apenas o prompt — Ctrl+Shift+Enter nas instruções"
                   >
                     {isRegenerating ? (
                       <RefreshCw size={10} className="animate-spin" />
@@ -2460,7 +2492,7 @@ ${userPromptText}`;
                     }}
                     disabled={isRegenerating || isQueued}
                     className="h-[35px] bg-[#D4AF37]/10 hover:bg-[#D4AF37] hover:text-black border border-[#D4AF37]/80 hover:border-[#D4AF37] text-[#D4AF37] text-[9px] uppercase tracking-wider rounded transition-colors flex items-center justify-center gap-1 cursor-pointer font-bold px-2 flex-1 disabled:opacity-50 disabled:cursor-wait"
-                    title="Gerar prompt e em seguida iniciar a criação da imagem"
+                    title="Gerar prompt e imagem — Ctrl+Enter nas instruções"
                   >
                     <Sparkles size={10} />
                     <span>Prompt +IMG</span>
@@ -2738,7 +2770,7 @@ ${userPromptText}`;
                     </span>
                   </h3>
                   <p className="text-[9px] font-mono text-zinc-500 uppercase tracking-wider truncate">
-                    Direção Visual + Chat Geral + Referências · Candidatos só aplicam via “✓ Usar na Cena”
+                    Escolha a imagem ativa e o fundo de edição · As marcações ficam preservadas
                   </p>
                 </div>
               </div>
@@ -2756,6 +2788,7 @@ ${userPromptText}`;
             <StudioVisualMarker
               sceneId={scene.id}
               activeSceneImageUrl={scene.generatedImageUrl}
+              imageVersions={scene.imageVersions || []}
               sceneText={scene.text}
               sceneDescription={scene.description}
               scenePrompt={scene.prompt}
@@ -2774,7 +2807,7 @@ ${userPromptText}`;
               onSelectPromptModel={setSelectedPromptModel}
               onChangeDraft={(nextDraft) => onUpdateMarkerDraft?.(scene.id, nextDraft)}
               onGenerateCorrection={(payload) => onRunVisualMarker?.(scene.id, payload)}
-              onApplyCandidateToScene={(explicitAttempt) => onApplyMarkerCandidate?.(scene.id, explicitAttempt)}
+              onApplyCandidateToScene={(explicitAttempt, latestDraft) => onApplyMarkerCandidate?.(scene.id, explicitAttempt, latestDraft)}
               onApplyHistoryImageToScene={(msg) => handleSelectChatImage(msg)}
               onContinueEditingCandidate={() => onContinueEditingMarkerCandidate?.(scene.id)}
               onDismissWithoutApproval={(latestDraft) => onDismissStudioDraft?.(scene.id, latestDraft)}

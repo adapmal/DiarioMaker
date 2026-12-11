@@ -14,6 +14,7 @@ test("selecting a version restores its metadata, saves, and preserves Undo/Redo;
     { id: "b", url: "/projects/demo/imagens/b.png", prompt: "prompt B", description: "B", letter: "B" },
   ];
   const state: any = {
+    structuredClone,
     scenes: [{ id: "scene", generatedImageUrl: versions[0].url, prompt: "prompt A", description: "A", imageVersions: versions, imageCount: 2, renderStatus: "completed" }],
     history: ["previous edit"], redo: ["undone edit"], saves: 0, archive: [],
     activeStudioSceneIdRef: { current: "scene" },
@@ -70,4 +71,24 @@ test("selecting a version restores its metadata, saves, and preserves Undo/Redo;
     "MANDATORY VISUAL STYLE: Urban Realism. BASE SCENE DESCRIPTION: edited manually. 16:9 aspect ratio"
   );
   assert.equal(state.scenes[0].prompt, "edited manually");
+
+  // Background Studio application builds its patch from the current scene and archives both images.
+  state.scenes[0].text = "Narração editada durante a geração";
+  const beforeHistory = state.history.length;
+  const beforeSaves = state.saves;
+  vm.runInContext(
+    'handleUpdateScene("scene", current => ({ generatedImageUrl: "/projects/demo/imagens/studio.png", imageVersions: current.imageVersions, chatHistory: [...(current.chatHistory || []), { id: "studio-result", role: "assistant", text: "Imagem aplicada" }] }), true, { prompt: "Pedido original do Estúdio" })',
+    context
+  );
+  assert.equal(state.scenes[0].generatedImageUrl, "/projects/demo/imagens/studio.png");
+  assert.equal(state.scenes[0].text, "Narração editada durante a geração");
+  assert.equal(state.scenes[0].prompt, "edited manually");
+  assert.ok(state.scenes[0].imageVersions.some((v: any) => v.url === "/projects/demo/imagens/c.png"));
+  assert.equal(state.scenes[0].imageVersions[0].prompt, "Pedido original do Estúdio");
+  assert.equal(state.scenes[0].chatHistory[0].id, "studio-result");
+  assert.equal(state.history.length, beforeHistory + 1, "background application remains undoable");
+  assert.equal(state.saves, beforeSaves + 1);
+  for (let i = 0; i < 12; i++) vm.runInContext(`handleUpdateScene("scene", { generatedImageUrl: "/projects/demo/imagens/extra-${i}.png" })`, context);
+  assert.equal(state.scenes[0].imageVersions.length, 16, "the complete image history survives more than six generations");
+  assert.ok(state.scenes[0].imageVersions.some((v: any) => v.url === versions[0].url), "the original remains available");
 });

@@ -41,12 +41,17 @@ export function snapshotContentSignature(state: any): string {
         d: s?.description || "",
         p: s?.prompt || "",
         g: s?.generationGuidelines || "",
+        ar: Array.isArray(s?.assetRefs) ? s.assetRefs.map((r: any) => ({ ...r,
+          referenceImages: (r.referenceImages || []).map((image: any) => ({ ...image, url: normalizeAssetUrlForCompare(image.url) })),
+          overrides: { ...r.overrides, referenceImages: (r.overrides?.referenceImages || []).map((image: any) => ({ ...image, url: normalizeAssetUrlForCompare(image.url) })) },
+        })) : [],
+        arm: s?.assetReferenceMode || "images",
         st: s?.startTime ?? null,
         et: s?.endTime ?? null,
         img: normalizeAssetUrlForCompare(s?.generatedImageUrl),
         ref: normalizeAssetUrlForCompare(s?.visualInstructionImage),
         vs: Array.isArray(s?.imageVersions)
-          ? s.imageVersions.map((v: any) => `${v?.letter || ""}:${normalizeAssetUrlForCompare(v?.url)}`)
+          ? s.imageVersions.map((v: any) => `${v?.letter || ""}:${normalizeAssetUrlForCompare(v?.url)}:${normalizeAssetUrlForCompare(v?.baseImageUrl)}`)
           : [],
         md: s?.visualMarkerDraft
           ? {

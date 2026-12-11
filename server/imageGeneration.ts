@@ -1,6 +1,6 @@
 import type { GoogleGenAI, Part } from "@google/genai";
 
-export type ReferenceImageRole = "base" | "annotation_map" | "general_reference" | "annotation_reference";
+export type ReferenceImageRole = "base" | "annotation_map" | "general_reference" | "annotation_reference" | "asset_reference";
 
 export interface InlineImage { data: string; mimeType: string }
 export interface InlineReference extends InlineImage {
@@ -11,6 +11,8 @@ export interface InlineReference extends InlineImage {
 
 function formatReferenceRoleTag(ref: InlineReference): string {
   switch (ref.role) {
+    case "asset_reference":
+      return "ASSET IDENTITY / APPEARANCE REFERENCE";
     case "base":
       return "BASE IMAGE";
     case "annotation_map":

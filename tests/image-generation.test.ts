@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { generateGoogleImage, generateOpenAiImage, ImageRequestError, openAiImageSize, resolveImageModel } from "../server/imageGeneration";
+import { readSceneAssetRefs } from "../server/sceneAssets";
+import { appendAssetContinuity, assetReferenceManifest } from "../src/lib/sceneAssets";
 
 const reference = { mimeType: "image/png", data: "cmVmZXJlbmNl" };
 
@@ -87,7 +89,7 @@ test("route uses saved OpenAI key without header, never falls back to Google, re
   const context = {
     app: { post: (_: any, fn: any) => handler = fn },
     loadUserConfig: () => config,
-    resolveImageModel, ImageRequestError, openAiImageSize,
+    resolveImageModel, ImageRequestError, openAiImageSize, readSceneAssetRefs, appendAssetContinuity, assetReferenceManifest,
     generateOpenAiImage: async (key: string) => { calledKey = key; return "data:image/png;base64,result"; },
     getGeminiClient: () => { throw new Error("Wrong provider"); },
     sanitizeErrorMessage: (text: string) => text,
@@ -113,7 +115,7 @@ test("generation route passes selected Google model and reference to the actual 
   let handler: any, sent: any, response: any;
   const context = {
     app: { post: (_: any, fn: any) => handler = fn },
-    resolveImageModel, ImageRequestError, openAiImageSize,
+    resolveImageModel, ImageRequestError, openAiImageSize, readSceneAssetRefs, appendAssetContinuity, assetReferenceManifest,
     imageUrlToInlineData: async () => reference,
     getGeminiClient: () => ({}),
     generateGoogleImage: async (_: any, model: string, prompt: string, ref: any) => {
@@ -124,7 +126,10 @@ test("generation route passes selected Google model and reference to the actual 
   vm.runInNewContext(transformSync(source.slice(start, end), { loader: "ts" }).code, context);
   const res = { json: (value: any) => response = value, status: () => res };
   await handler({ body: { prompt: "scene", model: "gemini-3-pro-image-preview", visualInstructionImage: "reference" }, get: () => undefined }, res);
-  assert.deepEqual(sent, { model: "gemini-3-pro-image-preview", prompt: "scene", ref: reference });
+  assert.equal(sent.model, "gemini-3-pro-image-preview");
+  assert.equal(sent.prompt, "scene");
+  assert.equal(sent.ref.length, 1);
+  assert.deepEqual({ ...sent.ref[0] }, { ...reference, role: "general_reference" });
   assert.equal(response.isAiGenerated, true);
 });
 
@@ -192,7 +197,7 @@ test("multi-reference dispatch sends labeled images to Gemini Image and image[] 
   let handler: any, sentRoute: any, routeRes: any;
   const context = {
     app: { post: (_: any, fn: any) => (handler = fn) },
-    resolveImageModel, ImageRequestError, openAiImageSize,
+    resolveImageModel, ImageRequestError, openAiImageSize, readSceneAssetRefs, appendAssetContinuity, assetReferenceManifest,
     imageUrlToInlineData: async (u: string) => ({ mimeType: "image/png", data: u === "base" ? "cmVm" : "bWFw" }),
     getGeminiClient: () => ({}),
     generateGoogleImage: async (_: any, model: string, prompt: string, ref: any) => {
@@ -208,6 +213,7 @@ test("multi-reference dispatch sends labeled images to Gemini Image and image[] 
       body: {
         prompt: "Edit marked regions",
         model: "nano_banana",
+        assetRefs: [{ id: "jesus-scene", mention: "jesus_33", kind: "character", name: "Jesus", description: "Same recognizable face.", versionName: "33 anos", versionDescription: "Adult", referenceImages: [{ id: "face", name: "Face", purpose: "identity", url: "data:image/png;base64,cmVm" }], overrides: { instructions: "Red robe", referenceImages: [] } }],
         referenceImages: [
           { url: "base", role: "base", label: "BASE" },
           { url: "map", role: "annotation_map", label: "MAP" },
@@ -220,10 +226,18 @@ test("multi-reference dispatch sends labeled images to Gemini Image and image[] 
     res
   );
   assert.equal(routeRes.isAiGenerated, true);
-  assert.equal(sentRoute.ref.length, 4);
+  assert.equal(sentRoute.ref.length, 5);
   assert.equal(sentRoute.ref[0].role, "base");
   assert.equal(sentRoute.ref[1].role, "annotation_map");
   assert.equal(sentRoute.ref[2].role, "general_reference");
   assert.equal(sentRoute.ref[3].role, "annotation_reference");
   assert.equal(sentRoute.ref[3].markerNumber, 2);
+  assert.equal(sentRoute.ref[4].role, "asset_reference");
+  assert.match(sentRoute.ref[4].label, /@jesus_33.*identity/);
+  assert.match(sentRoute.prompt, /SCENE ADAPTATION \(priority\): Red robe/);
+  assert.equal(routeRes.metadata.promptUsed, sentRoute.prompt);
+  sentRoute = undefined;
+  await handler({ body: { prompt: "scene", model: "nano_banana", referenceImages: Array.from({ length: 17 }, () => ({ url: "base" })) }, get: () => undefined }, res);
+  assert.equal(sentRoute, undefined, "excess references must be rejected before provider dispatch");
+  assert.match(routeRes.error, /16 referências/);
 });

@@ -1,3 +1,4 @@
+import type { SceneAssetRef } from "./lib/libraryTypes";
 export type VisualAnnotationIntent = "change" | "preserve";
 
 export interface VisualReferenceImage {
@@ -31,6 +32,8 @@ export interface VisualAreaAnnotation {
 export type VisualAnnotation = VisualPointAnnotation | VisualAreaAnnotation;
 
 export interface VisualMarkerCandidate {
+  baseImageUrl?: string;
+  assetRefsUsed?: SceneAssetRef[];
   id?: string;
   url: string;
   model?: string;
@@ -61,6 +64,7 @@ export interface VisualStudioCheckpoint {
 }
 
 export interface VisualStudioAttempt {
+  assetRefsUsed?: SceneAssetRef[];
   id: string;
   imageUrl: string;
   baseImageUrl?: string;
@@ -101,6 +105,7 @@ export interface VisualMarkerDraft {
 }
 
 export interface StudioChatMessage {
+  assetRefsUsed?: SceneAssetRef[];
   id: string;
   role: "user" | "assistant";
   text: string;
@@ -118,6 +123,7 @@ export interface StudioChatMessage {
 }
 
 export interface ImageVersion {
+  baseImageUrl?: string;
   id: string;
   url: string;
   model?: string;
@@ -128,6 +134,7 @@ export interface ImageVersion {
   renderTimeSeconds?: number;
   letter?: string;
   chatHistory?: StudioChatMessage[];
+  assetRefsUsed?: SceneAssetRef[];
 }
 
 export interface StoryboardScene {
@@ -142,6 +149,8 @@ export interface StoryboardScene {
   engineName?: string;
   renderTimeSeconds?: number;
   generationGuidelines?: string;
+  assetRefs?: SceneAssetRef[];
+  assetReferenceMode?: "images" | "text";
   globalGenerationGuidelines?: string;
   pendingBatchGuidelines?: string;
   applyDirectivesOnRender?: boolean;

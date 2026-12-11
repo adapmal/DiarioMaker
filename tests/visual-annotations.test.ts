@@ -38,6 +38,7 @@ import {
 } from "../src/lib/visualAnnotations";
 import { createQueueOperationController } from "../src/lib/batchGenerationUtils";
 import { isSameImage } from "../src/lib/imageUtils";
+import { changeStudioBackground, collectStudioVersions } from "../src/lib/studioVersions";
 
 test("visualAnnotations: unified prompt enforces PRESERVE > general & CHANGE, distinguishes all 4 image roles, and flags contradictions", () => {
   const generalRefs: VisualReferenceImage[] = [
@@ -468,7 +469,7 @@ test("interaction: pin drag updates locally (zero parent writes on move), commit
   assert.equal((restoredDraft as VisualMarkerDraft).annotations[0].referenceImage?.url, "/img/face-ref.png");
 });
 
-test("interaction: background unified generation preserves cleared annotations ([]), sends distinct roles, saves candidate without replacing active image, and respects Apply/Continue/Switch", async () => {
+test("interaction: open Studio compares candidates; closed Studio applies the result while preserving live edits and cancelling project-switch jobs", async () => {
   const appSource = fs.readFileSync(path.resolve("src", "App.tsx"), "utf8");
   const runnerStart = appSource.indexOf("  const markerOpControllersRef =");
   const runnerEnd =
@@ -541,9 +542,17 @@ test("interaction: background unified generation preserves cleared annotations (
     openAiDalleModel: "gpt-image-2",
     useOpenAiForPrompts: false,
     stylePreference: "auto",
+    library: { state: { entries: [] } },
+    prepareSceneAssets: async (text: string, refs: any[] = []) => ({ generationGuidelines: text, assetRefs: refs }),
     getCachedImage: async () => null,
+    requestAssetRefs: async (refs: any[] = []) => structuredClone(refs),
+    structuredClone,
+    appendAssetContinuity: (prompt: string) => prompt,
+    unresolvedMentions: () => [],
     activeStudioSceneIdRef: { current: "scene-1" as string | null },
     attemptFromCandidate,
+    collectStudioVersions,
+    changeStudioBackground,
     beginContinueEditingOnCandidate,
     createQueueOperationController,
     createCleanMarkerDraft,
@@ -557,6 +566,7 @@ test("interaction: background unified generation preserves cleared annotations (
       state.scenes = typeof fn === "function" ? fn(state.scenes) : fn;
     },
     handleUpdateScene(id: string, fields: any, _autosave?: boolean, _meta?: any) {
+      if (typeof fields === "function") fields = fields(state.scenes.find((s: any) => s.id === id));
       if (fields.generatedImageUrl) savedHistoryCount++;
       state.scenes = state.scenes.map((s: any) => (s.id === id ? { ...s, ...fields } : s));
     },
@@ -676,16 +686,16 @@ test("interaction: background unified generation preserves cleared annotations (
   api.handleDismissStudioDraft("scene-1", state.scenes[0].visualMarkerDraft);
   state.activeStudioSceneIdRef.current = null;
 
-  // Reopen state check: original base + original marker restored, card still approved original, attempt + followUpDraft preserved!
+  // Closing returns to the active card image while keeping pending markers from the working image.
   assert.equal(state.scenes[0].generatedImageUrl, "/api/project-documents/p1/assets/base.png");
   assert.equal(state.scenes[0].visualMarkerDraft.baseImage.url, "/api/project-documents/p1/assets/base.png");
   assert.equal(state.scenes[0].visualMarkerDraft.annotations.length, 1);
-  assert.equal(state.scenes[0].visualMarkerDraft.annotations[0].id, "p1");
+  assert.equal(state.scenes[0].visualMarkerDraft.annotations[0].id, "exp-1");
   assert.equal(state.scenes[0].visualMarkerDraft.candidate, undefined);
   assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts.length, 1);
   assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts[0].followUpDraft.annotations[0].id, "exp-1");
 
-  // 4. In-flight generation arriving AFTER Esc (while Studio is closed) lands in unappliedAttempts WITHOUT replacing card or original base!
+  // 4. Closing the Studio while it is working now applies the arriving image to its card.
   let saveCounter = 0;
   const origFetch = state.fetch;
   state.fetch = (url: string, opts: any) => {
@@ -698,6 +708,7 @@ test("interaction: background unified generation preserves cleared annotations (
     }
     return origFetch(url, opts);
   };
+  state.activeStudioSceneIdRef.current = "scene-1";
   const lateRun = api.handleRunVisualMarkerGeneration("scene-1", {
     baseImageUrl: "/api/project-documents/p1/assets/candidate-1.png",
     prompt: "Rodada iniciada antes do Esc",
@@ -709,18 +720,27 @@ test("interaction: background unified generation preserves cleared annotations (
     preserveRest: true,
   });
   await new Promise((r) => setImmediate(r));
+  state.activeStudioSceneIdRef.current = "another-scene";
+  state.scenes[0].text = "Narração editada enquanto a imagem era gerada";
+  state.scenes[0].prompt = "Prompt editado enquanto a imagem era gerada";
+  state.scenes[0].isPromptModified = true;
+  state.scenes[0].imageVersions.push({ id: "manual", url: "/manual-image.png", letter: "C" });
   resolveFetch({ ok: true, json: async () => ({ imageUrl: "data:image/png;base64,LATE_AFTER_ESC" }) });
   await lateRun;
-  assert.equal(state.scenes[0].generatedImageUrl, "/api/project-documents/p1/assets/base.png", "late result after Esc must NOT auto-apply");
-  assert.equal(state.scenes[0].visualMarkerDraft.baseImage.url, "/api/project-documents/p1/assets/base.png", "late result must NOT overwrite restored original base");
-  assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts.length, 2, "late result must be added to unappliedAttempts");
-  assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts[0].imageUrl, "/api/project-documents/p1/assets/candidate-late-1.png");
+  assert.equal(state.scenes[0].generatedImageUrl, "/api/project-documents/p1/assets/candidate-late-1.png", "result after closing must become the active image");
+  assert.equal(state.scenes[0].visualMarkerDraft.baseImage.url, "/api/project-documents/p1/assets/candidate-late-1.png");
+  assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts.length, 1, "already applied result must not remain pending");
+  assert.equal(state.scenes[0].text, "Narração editada enquanto a imagem era gerada");
+  assert.equal(state.scenes[0].prompt, "Prompt editado enquanto a imagem era gerada");
+  assert.equal(state.scenes[0].isPromptModified, true);
+  assert.ok(state.scenes[0].imageVersions.some((v: any) => v.id === "manual"), "concurrent image history changes must survive");
+  assert.equal(savedHistoryCount, 1);
 
   // 5. Explicit Apply ("Usar na Cena") from unappliedAttempts approves image and removes it from unappliedAttempts
   api.handleApplyMarkerCandidate("scene-1", state.scenes[0].visualMarkerDraft.unappliedAttempts[0]);
-  assert.equal(state.scenes[0].generatedImageUrl, "/api/project-documents/p1/assets/candidate-late-1.png");
-  assert.equal(savedHistoryCount, 1);
-  assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts.length, 1);
+  assert.equal(state.scenes[0].generatedImageUrl, "/api/project-documents/p1/assets/candidate-1.png");
+  assert.equal(savedHistoryCount, 2);
+  assert.equal(state.scenes[0].visualMarkerDraft.unappliedAttempts.length, 0);
 
   // 6. Project switch cancels in-flight generation cleanly so late response cannot pollute new project
   const secondRun = api.handleRunVisualMarkerGeneration("scene-1", {
@@ -738,6 +758,7 @@ test("interaction: background unified generation preserves cleared annotations (
   resolveFetch({ ok: true, json: async () => ({ imageUrl: "data:image/png;base64,LATE" }) });
   await secondRun;
   assert.equal(state.scenes[0].visualMarkerDraft.candidate, undefined, "cancelled project-switch op must be ignored");
+  assert.equal(savedHistoryCount, 2, "cancelled jobs must not auto-apply");
 });
 
 test("studio refinements: Ctrl+Enter shortcut, editable-text paste/space guard, and Esc checkpoint + unapplied attempt recovery", () => {
