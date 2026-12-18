@@ -170,6 +170,7 @@ export interface StoryboardScene {
   imageVersions?: ImageVersion[];
   visualInstructionImage?: string;
   connectionGroupId?: string;
+  connectionGroupIds?: string[];
   imageCount?: number;
   startTime?: number;
   endTime?: number;
@@ -208,6 +209,7 @@ export interface ConnectionGroup {
   name: string;
   color: string;
   description?: string;
+  instruction?: string;
 }
 
 export type StylePreference = "auto" | "caravaggio" | "urban_realism" | string;

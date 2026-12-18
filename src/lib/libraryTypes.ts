@@ -2,7 +2,11 @@ import type { ArtisticStyle, VisualReferenceImage } from "../types";
 
 export type AssetImagePurpose = "identity" | "costume" | "environment" | "style" | "sheet" | "general";
 export interface LibraryImage { id: string; name: string; path: string; purpose: AssetImagePurpose; }
-export interface SceneReferenceImage extends VisualReferenceImage { purpose?: AssetImagePurpose; }
+export interface SceneReferenceImage extends VisualReferenceImage {
+  purpose?: AssetImagePurpose;
+  originalPath?: string;
+  origin?: "base" | "version";
+}
 export interface SceneAssetRef {
   id: string;
   mention: string;

@@ -119,6 +119,70 @@ export function mergeAssetRefs(a: SceneAssetRef[] = [], b: SceneAssetRef[] = [])
   }
   return result;
 }
+export function canChooseAssetVersion(ref: SceneAssetRef, entries: LocalLibraryEntry[]): boolean {
+  if (!ref.sourceId) return false;
+  const record = entries.find(item => item.entry.id === ref.sourceId);
+  return Boolean(record && (record.entry.versions.length > 0 || Boolean(ref.versionId)));
+}
+
+export interface AssetSelectionInsertion {
+  replaceQuery?: boolean;
+  queryStart?: number;
+  queryEnd?: number;
+  expectedToken?: string;
+}
+
+/** Re-validates mention uniqueness, @query position and the 24-element cap against live scene state after async snapshot loading. */
+export function applySelectedAsset(
+  liveText: string,
+  liveRefs: SceneAssetRef[],
+  snapshot: SceneAssetRef,
+  insertion: AssetSelectionInsertion = {}
+): { text: string; refs: SceneAssetRef[]; cursor: number } {
+  const mention = uniqueMention(snapshot.mention, liveRefs);
+  const ref: SceneAssetRef = mention === snapshot.mention ? snapshot : { ...snapshot, mention };
+
+  const validBefore =
+    insertion.queryStart !== undefined &&
+    !/[\p{L}\p{N}_@]$/u.test(liveText.slice(0, insertion.queryStart));
+  const validAfter =
+    insertion.queryEnd !== undefined &&
+    !/^[\p{L}\p{N}_-]/u.test(liveText.slice(insertion.queryEnd));
+  const canReplaceInPlace =
+    Boolean(insertion.replaceQuery) &&
+    insertion.queryStart !== undefined &&
+    insertion.queryEnd !== undefined &&
+    insertion.expectedToken !== undefined &&
+    insertion.queryStart >= 0 &&
+    insertion.queryEnd <= liveText.length &&
+    liveText.slice(insertion.queryStart, insertion.queryEnd) === insertion.expectedToken &&
+    validBefore &&
+    validAfter;
+
+  let text: string;
+  let cursor: number;
+  if (canReplaceInPlace) {
+    const start = insertion.queryStart!;
+    const end = insertion.queryEnd!;
+    const after = liveText.slice(end);
+    const hasTrailingSpace = after.startsWith(" ");
+    const spacer = hasTrailingSpace ? "" : " ";
+    text = `${liveText.slice(0, start)}@${ref.mention}${spacer}${after}`;
+    cursor = start + ref.mention.length + 2;
+  } else {
+    const separator = liveText && !/\s$/.test(liveText) ? " " : "";
+    text = `${liveText}${separator}@${ref.mention} `;
+    cursor = text.length;
+  }
+
+  const tokens = mentionTokens(text);
+  const kept = liveRefs.filter(v => tokens.includes(v.mention));
+  if (kept.length >= 24) {
+    throw new Error("Esta cena já tem 24 elementos. Remova um antes de adicionar outro.");
+  }
+  return { text, refs: [...kept, ref], cursor };
+}
+
 export function mergeAssetBindings(a: { assetRefs?: SceneAssetRef[]; generationGuidelines?: string }, b: { assetRefs?: SceneAssetRef[]; generationGuidelines?: string }) {
   const assetRefs = mergeAssetRefs(a.assetRefs, b.assetRefs);
   const renames = new Map<string, string>();

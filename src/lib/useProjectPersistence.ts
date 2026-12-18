@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getCachedImage, setCachedImage, deleteCachedImage } from "./cacheStore";
+import { getSceneGroupIds, resolveProjectConnectionGroups } from "./sceneConnections";
 
 export interface DocumentLocation { id: string; root: string; fileName: string; name: string; revision: number }
 export interface DocumentResult { location: DocumentLocation; data: any; updatedAt: string; warning?: string; cancelled?: boolean }
@@ -41,6 +42,7 @@ export function snapshotContentSignature(state: any): string {
         d: s?.description || "",
         p: s?.prompt || "",
         g: s?.generationGuidelines || "",
+        cg: getSceneGroupIds(s),
         ar: Array.isArray(s?.assetRefs) ? s.assetRefs.map((r: any) => ({ ...r,
           referenceImages: (r.referenceImages || []).map((image: any) => ({ ...image, url: normalizeAssetUrlForCompare(image.url) })),
           overrides: { ...r.overrides, referenceImages: (r.overrides?.referenceImages || []).map((image: any) => ({ ...image, url: normalizeAssetUrlForCompare(image.url) })) },
@@ -91,7 +93,13 @@ export function snapshotContentSignature(state: any): string {
     date: state.diaryDate || "",
     audio: state.originalAudioPath || state.audioNarrationUrl || "",
     style: state.selectedStyle || state.stylePreference || "",
-    groups: Array.isArray(state.connectionGroups) ? state.connectionGroups : [],
+    groups: resolveProjectConnectionGroups(state.connectionGroups, state.scenes).map(g => ({
+      id: g.id,
+      name: g.name,
+      color: g.color,
+      description: g.description || "",
+      instruction: g.instruction || "",
+    })),
     scenes,
   });
 }

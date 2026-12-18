@@ -5,6 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { mergeAssetBindings } from "../src/lib/sceneAssets";
+import { cloneConnectionGroupIds, mergeConnectionGroupIds } from "../src/lib/sceneConnections";
 import {
   buildManualEditPatch,
   reconcileManualEditSession,
@@ -102,7 +103,7 @@ function createEditSessionHarness(initialScenes: any[]) {
   const appSource = fs.readFileSync(path.resolve("src", "App.tsx"), "utf8");
 
   const appHelpers = appSource
-    .slice(appSource.indexOf("export const getCanonicalImageKey"), appSource.indexOf("interface ModelPriceInfo"))
+    .slice(appSource.indexOf("export const getCanonicalImageKey"), appSource.indexOf("export default function App"))
     .replace(/^export /gm, "");
   const getNextSceneNumberCode = appSource.slice(
     appSource.indexOf("  const getNextSceneNumber ="),
@@ -118,7 +119,7 @@ function createEditSessionHarness(initialScenes: any[]) {
   );
 
   const appState: any = {
-    structuredClone, mergeAssetBindings,
+    structuredClone, mergeAssetBindings, cloneConnectionGroupIds, mergeConnectionGroupIds, connectionGroups: [],
     scenes: structuredClone(initialScenes),
     history: [] as any[],
     redo: [] as any[],

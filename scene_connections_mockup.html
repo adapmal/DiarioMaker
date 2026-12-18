@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mockup — Conectar Cenas (Modo Grade)</title>
+<style>
+  :root {
+    --bg: #161616;
+    --panel: #1a1a1a;
+    --card: #1f1f1f;
+    --card-2: #242424;
+    --line: #2d2d2d;
+    --text: #e7e5e4;
+    --muted: #a8a29e;
+    --faint: #78716c;
+    --accent: #D4AF37;
+    --ok: #10B981;
+    --warn: #F97316;
+    --danger: #F43F5E;
+    --col-min: 200px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  /* ---------- topbar ---------- */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 18px; background: rgba(22,22,22,.92);
+    backdrop-filter: blur(6px); border-bottom: 1px solid var(--line);
+  }
+  .brand { font-weight: 700; letter-spacing: .3px; }
+  .brand small { color: var(--muted); font-weight: 400; margin-left: 8px; }
+  .badge-mock { font-size: 11px; color: var(--muted); border: 1px dashed var(--line); border-radius: 999px; padding: 3px 9px; }
+  .spacer { flex: 1; }
+
+  .btn {
+    appearance: none; border: 1px solid var(--line); background: var(--card);
+    color: var(--text); border-radius: 8px; padding: 8px 14px;
+    cursor: pointer; font-size: 13px; transition: .15s;
+  }
+  .btn:hover { background: var(--card-2); border-color: #3a3a3a; }
+  .btn.primary { background: var(--accent); color: #161616; border-color: transparent; font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.ghost { background: transparent; }
+  .btn.danger { color: #fff; background: var(--danger); border-color: transparent; font-weight: 600; }
+  .btn.danger:hover { filter: brightness(1.08); }
+  .btn.small { padding: 5px 11px; font-size: 12px; }
+
+  /* ---------- list view ---------- */
+  .wrap { max-width: 860px; margin: 0 auto; padding: 24px 18px 80px; }
+  .view-title { font-size: 12px; text-transform: uppercase; letter-spacing: .14em; color: var(--faint); margin: 4px 0 16px; }
+  .card-list { display: flex; flex-direction: column; gap: 16px; }
+
+  .scene-card { display: grid; grid-template-columns: 6px 1fr; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .strip-v { display: flex; flex-direction: column; background: #111; }
+  .strip-v .seg { flex: 1; min-height: 8px; }
+  .strip-v .seg.none { background: var(--line); }
+
+  .card-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .card-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .scene-num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--muted); font-weight: 600; }
+
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; border: 1px solid transparent; background: #141414; }
+  .pill.clickable { cursor: pointer; }
+  .pill.clickable:hover { background: #2a2a2a; }
+  .pill.removable { cursor: pointer; }
+  .pill.removable:hover { background: #2a1518; border-color: rgba(244,63,94,.55); }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .pill .pill-x { color: var(--faint); margin-left: 2px; }
+  .pill.removable:hover .pill-x { color: var(--danger); }
+
+  .media-row { display: grid; grid-template-columns: 210px 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 640px) { .media-row { grid-template-columns: 1fr; } }
+
+  .thumb { aspect-ratio: 16 / 9; border-radius: 8px; position: relative; overflow: hidden; display: flex; align-items: flex-end; justify-content: flex-start; box-shadow: inset 0 0 0 1px rgba(255,255,255,.06); }
+  .thumb .thumb-num { position: absolute; top: 6px; left: 8px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: rgba(255,255,255,.85); background: rgba(0,0,0,.35); padding: 1px 7px; border-radius: 6px; }
+  .thumb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 55%, rgba(0,0,0,.55)); }
+
+  .narration { color: var(--text); font-size: 14.5px; }
+  .narration.clamp3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .empty-pill { font-size: 11.5px; color: var(--faint); font-style: italic; }
+
+  /* ---------- grid view ---------- */
+  .grid-view { max-width: 1280px; margin: 0 auto; padding: 18px 18px 90px; }
+
+  .control-panel { position: sticky; top: 57px; z-index: 20; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 18px; }
+  .cp-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .cp-label { font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: var(--faint); }
+
+  .group-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .gchip { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); cursor: pointer; font-size: 12.5px; transition: .12s; }
+  .gchip:hover { background: var(--card-2); }
+  .gchip.active { border-color: var(--chip-c, var(--accent)); background: #232323; box-shadow: 0 0 0 1px var(--chip-c, var(--accent)); }
+  .gchip .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+  .gchip .cnt { color: var(--muted); font-size: 11.5px; }
+
+  .icon-btn { border: 1px solid var(--line); background: var(--card); color: var(--muted); height: 30px; padding: 0 10px; border-radius: 8px; cursor: pointer; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
+  .icon-btn:hover { color: var(--text); background: var(--card-2); }
+  .icon-btn.danger:hover { color: var(--danger); }
+
+  /* editor / create / delete sub-panels */
+  .sub-panel { background: #111; border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .sub-panel .ge-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+  .ge-label { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--faint); }
+  .ge-input, .ge-textarea {
+    width: 100%; background: #0c0c0c; color: var(--text);
+    border: 1px solid #3a3a3a; border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+  }
+  .ge-textarea { min-height: 72px; resize: vertical; line-height: 1.5; }
+  .ge-input:focus, .ge-textarea:focus { outline: none; border-color: var(--accent); }
+
+  .char-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .char-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #1c1c1c; border: 1px solid #3a3a3a; color: var(--text); cursor: pointer; }
+  .char-chip:hover { border-color: var(--accent); color: var(--accent); }
+  .char-chip .at { color: var(--accent); }
+
+  .swatches { display: inline-flex; gap: 6px; padding: 6px 8px; background: #0c0c0c; border: 1px solid var(--line); border-radius: 10px; }
+  .swatch { width: 22px; height: 22px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; }
+  .swatch:hover { border-color: #fff; }
+  .swatch.sel { border-color: #fff; }
+
+  .seg-group { display: inline-flex; gap: 6px; align-items: center; }
+  .filter-btn { border: 1px solid var(--line); background: var(--card); color: var(--muted); padding: 5px 11px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+  .filter-btn:hover { color: var(--text); }
+  .filter-btn.on { background: #2c2c2c; color: var(--text); border-color: #4a4a4a; }
+
+  .density-btn { border: 1px solid var(--line); background: var(--card); color: var(--muted); min-width: 30px; padding: 5px 10px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+  .density-btn.on { color: var(--text); border-color: #4a4a4a; background: #2c2c2c; }
+
+  .hint { font-size: 11.5px; color: var(--faint); }
+  .warn-note { font-size: 11.5px; color: var(--warn); }
+  .dedup-note { font-size: 11px; color: var(--faint); font-style: italic; }
+
+  .scene-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--col-min), 1fr)); gap: 14px; }
+
+  .gcard { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; cursor: pointer; transition: transform .1s, border-color .12s, box-shadow .12s; display: flex; flex-direction: column; }
+  .gcard:hover { transform: translateY(-2px); border-color: #3d3d3d; }
+  .gcard.focused { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(212,175,55,.35); }
+
+  .strip-h { display: flex; height: 6px; }
+  .strip-h .seg { flex: 1; }
+  .strip-h .seg.none { background: var(--line); }
+
+  .gcard-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px 4px; gap: 6px; }
+  .gcard-head .num { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .gcard-head .state { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+  .gcard-head .state.on { color: var(--ok); }
+
+  .gcard .thumb { margin: 0 10px; border-radius: 7px; }
+
+  .gcard-narr { padding: 8px 10px 4px; color: var(--text); font-size: 12.5px; }
+  .gcard-narr.clamp3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+
+  .gcard-foot { padding: 6px 10px 10px; display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; }
+  .gcard-foot .empty-pill { padding: 3px 0; }
+
+  /* ---------- tooltip ---------- */
+  .tooltip { position: fixed; z-index: 60; pointer-events: none; max-width: 340px; background: #101010; border: 1px solid #3a3a3a; border-radius: 9px; padding: 8px 11px; font-size: 12px; color: var(--text); box-shadow: 0 8px 24px rgba(0,0,0,.5); }
+  .tooltip .tip-name { font-weight: 600; }
+  .tooltip .tip-sub { color: var(--muted); margin-top: 3px; }
+  .tooltip .tip-full { color: var(--text); margin-top: 3px; line-height: 1.5; }
+
+  /* ---------- toast ---------- */
+  .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: #0f0f0f; border: 1px solid #3a3a3a; color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 30px rgba(0,0,0,.55); z-index: 70; }
+  .toast.ok { border-color: rgba(16,185,129,.5); }
+  .toast.warn { border-color: rgba(249,115,22,.5); }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+  <div class="topbar">
+    <div class="brand">DiarioMaker <small>Storyboard Studio</small></div>
+    <span class="badge-mock">mockup — não toca no app</span>
+    <div class="spacer"></div>
+    <button id="btnConnect" class="btn primary" onclick="enterGrid()">Conectar Cenas</button>
+  </div>
+
+  <!-- ============ LISTA ============ -->
+  <div id="listView" class="wrap">
+    <div class="view-title">Modo lista — cartelas normais com marcação multi-cor</div>
+    <div class="card-list" id="listCards"></div>
+  </div>
+
+  <!-- ============ GRADE ============ -->
+  <div id="gridView" class="grid-view hidden">
+    <div class="control-panel" id="controlPanel"></div>
+    <div class="hint" style="margin:0 2px 14px;">
+      <b>Clique</b> alterna no grupo ativo · <b>Shift+Clique</b> aplica ao intervalo ·
+      <b>Clique num chip</b> remove a cena daquele grupo · <b>Hover na narração</b> mostra o texto completo ·
+      <b>Esc</b> sai da grade · <b>Concluir</b> volta às cartelas maiores · <b>Desfazer sessão</b> reverte
+    </div>
+    <div class="scene-grid" id="grid"></div>
+  </div>
+
+  <div id="tooltip" class="tooltip hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+
+<script>
+  // ============================================================
+  //  Estado (espelho do modelo proposto)
+  // ============================================================
+  const PALETTE = ["#D4AF37","#3B82F6","#10B981","#F43F5E","#A855F7","#06B6D4","#F97316","#84CC16"];
+  const NAME_POOL = ["Delta","Épsilon","Zeta","Eta","Teta","Iota","Kappa","Lambda"];
+
+  let groups = [
+    { id:"group-1", name:"Grupo Alfa",  color:"#D4AF37", instruction:"", description:"Consistência de personagens e estilo" },
+    { id:"group-2", name:"Grupo Beta",  color:"#3B82F6", instruction:"", description:"Continuidade de cenários secundários" },
+    { id:"group-3", name:"Grupo Gama",  color:"#10B981", instruction:"", description:"Esquema cromático complementar" },
+  ];
+
+  let scenes = [
+    { id:"s1",  number:"01", hue:20,  chars:["Maria"],        groupIds:["group-1","group-2"], narration:"Maria atravessa o pátio sob a chuva, apertando o terço contra o peito." },
+    { id:"s2",  number:"02", hue:45,  chars:["O Pai"],        groupIds:["group-1"],           narration:"O pai observa da janela; a lamparina treme e alonga as sombras na parede." },
+    { id:"s3",  number:"03", hue:70,  chars:["Dona Antônia"], groupIds:["group-2","group-3"], narration:"A porta da cozinha range e Dona Antônia entra com a bacia de água quente." },
+    { id:"s4",  number:"04", hue:100, chars:[],               groupIds:[],                    narration:"Close nas mãos calejadas que despejam o café na caneca de ágata." },
+    { id:"s5",  number:"05", hue:130, chars:[],               groupIds:["group-1","group-3"], narration:"O quintal amanhece enevoado; galinhas ciscam perto do fogão de barro." },
+    { id:"s6",  number:"06", hue:160, chars:["Maria"],        groupIds:[],                    narration:"Maria pendura a roupa no varal e o vento faz o lençol estufar." },
+    { id:"s7",  number:"07", hue:190, chars:[],               groupIds:["group-2"],           narration:"O sino da matriz ecoa ao longe enquanto a cidade se agita na feira." },
+    { id:"s8",  number:"08", hue:220, chars:[],               groupIds:[],                    narration:"Plano geral da praça; fiéis sobem a escadaria de pedra." },
+    { id:"s9",  number:"09", hue:250, chars:["São José"],     groupIds:["group-1"],           narration:"A imagem de São José no altar, iluminada por velas, em contraluz." },
+    { id:"s10", number:"10", hue:280, chars:["Maria"],        groupIds:[],                    narration:"Maria ajoelha no banco de madeira e fecha os olhos." },
+    { id:"s11", number:"11", hue:310, chars:["O Padre"],      groupIds:["group-3"],           narration:"O padre ergue a hóstia; a fumaça do incenso sobe em espiral." },
+    { id:"s12", number:"12", hue:340, chars:["Maria"],        groupIds:[],                    narration:"A chuva cessa e um raio de sol corta o vitral sobre o corredor." },
+  ];
+
+  let activeGroupId = "group-1";
+  let filter = "todas";          // todas | ativo | conectadas | sem
+  let density = "m";             // p | m | g
+  let mode = "list";             // list | grid
+  let baseline = null;           // snapshot ao entrar na grade
+  let lastClickedIndex = null;
+  let focusedSceneId = "s1";
+
+  // painéis inline (substituem prompt/confirm nativos)
+  let editingGroupId = null;     // editor de grupo (nome + cor + instrução)
+  let creatingGroup = false;     // formulário "novo grupo"
+  let deletingGroupId = null;    // confirmação "excluir grupo"
+
+  // ============================================================
+  //  Helpers
+  // ============================================================
+  const $ = (id) => document.getElementById(id);
+
+  function groupById(id){ return groups.find(g => g.id === id); }
+  function sceneById(id){ return scenes.find(s => s.id === id); }
+
+  function cloneState(){
+    return { groups: groups.map(g => ({ ...g })), scenes: scenes.map(s => ({ ...s, groupIds:[...s.groupIds] })) };
+  }
+  function restoreState(snap){
+    groups = snap.groups.map(g => ({ ...g }));
+    scenes = snap.scenes.map(s => ({ ...s, groupIds:[...s.groupIds] }));
+  }
+
+  function connectedNumbers(sceneId, gid){ return scenes.filter(s => s.id !== sceneId && s.groupIds.includes(gid)).map(s => s.number); }
+  function groupCount(gid){ return scenes.filter(s => s.groupIds.includes(gid)).length; }
+  function groupChars(gid){
+    const set = new Set();
+    scenes.filter(s => s.groupIds.includes(gid)).forEach(s => s.chars.forEach(c => set.add(c)));
+    return [...set];
+  }
+
+  function nextColor(){ const used = new Set(groups.map(g => g.color)); return PALETTE.find(c => !used.has(c)) || PALETTE[groups.length % PALETTE.length]; }
+  function nextName(){ const used = new Set(groups.map(g => g.name.replace(/^Grupo /,""))); for (const n of NAME_POOL) if (!used.has(n)) return "Grupo " + n; return "Grupo " + (groups.length + 1); }
+  function thumbStyle(s){ return `background:linear-gradient(135deg,hsl(${s.hue},42%,34%),hsl(${s.hue + 24},45%,16%));`; }
+
+  function anyPanelOpen(){ return !!(editingGroupId || creatingGroup || deletingGroupId); }
+
+  // ============================================================
+  //  Render — lista
+  // ============================================================
+  function renderList(){
+    const host = $("listCards");
+    host.innerHTML = scenes.map(s => {
+      const segs = s.groupIds.length
+        ? s.groupIds.map(gid => `<div class="seg" style="background:${groupById(gid).color}"></div>`).join("")
+        : `<div class="seg none"></div>`;
+      const pills = s.groupIds.length
+        ? s.groupIds.map(gid => {
+            const g = groupById(gid);
+            const nums = connectedNumbers(s.id, gid);
+            return `<span class="pill clickable" style="border-color:${g.color}55" title="Abrir o modo grade neste grupo"
+                        onclick="openGridFromPill('${gid}')"
+                        onmouseenter="showTip(event,'${s.id}','${gid}')" onmouseleave="hideTip()" onmousemove="moveTip(event)">
+                      <span class="dot" style="background:${g.color}"></span>${g.name}
+                    </span>`;
+          }).join("")
+        : `<span class="empty-pill">Sem grupo</span>`;
+      return `
+        <div class="scene-card">
+          <div class="strip-v">${segs}</div>
+          <div class="card-body">
+            <div class="card-top">
+              <span class="scene-num">Cena ${s.number}</span>
+              ${pills}
+            </div>
+            <div class="media-row">
+              <div class="thumb" style="${thumbStyle(s)}"><span class="thumb-num">${s.number}</span></div>
+              <div class="narration">${s.narration}</div>
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  // ============================================================
+  //  Render — grade
+  // ============================================================
+  function renderGrid(){
+    renderControlPanel();
+    const host = $("grid");
+
+    const visible = scenes.filter(s => {
+      if (filter === "todas") return true;
+      if (filter === "ativo") return s.groupIds.includes(activeGroupId);
+      if (filter === "conectadas") return s.groupIds.length > 0;
+      if (filter === "sem") return s.groupIds.length === 0;
+      return true;
+    });
+
+    host.innerHTML = visible.map(s => {
+      const strip = s.groupIds.length
+        ? s.groupIds.map(gid => `<div class="seg" style="background:${groupById(gid).color}"></div>`).join("")
+        : `<div class="seg none"></div>`;
+
+      const inActive = s.groupIds.includes(activeGroupId);
+      const state = inActive
+        ? `<span class="state on">✔ ${groupById(activeGroupId).name.replace("Grupo ","")}</span>`
+        : `<span class="state">—</span>`;
+
+      const chips = s.groupIds.length
+        ? s.groupIds.map(gid => {
+            const g = groupById(gid);
+            const nums = connectedNumbers(s.id, gid);
+            return `<span class="pill removable" style="border-color:${g.color}55" title="Clique para remover deste grupo"
+                        onclick="removeFromGroup(event,'${s.id}','${gid}')"
+                        onmouseenter="showTip(event,'${s.id}','${gid}')" onmouseleave="hideTip()" onmousemove="moveTip(event)">
+                      <span class="dot" style="background:${g.color}"></span>${g.name}
+                      <span class="pill-x">×</span>
+                    </span>`;
+          }).join("")
+        : `<span class="empty-pill">Sem grupo</span>`;
+
+      const classes = ["gcard"];
+      if (s.id === focusedSceneId) classes.push("focused");
+
+      return `
+        <div class="${classes.join(" ")}" onclick="toggleScene(event,'${s.id}')">
+          <div class="strip-h">${strip}</div>
+          <div class="gcard-head">
+            <span class="num">${s.number}</span>
+            ${state}
+          </div>
+          <div class="thumb" style="${thumbStyle(s)}"><span class="thumb-num">${s.number}</span></div>
+          <div class="gcard-narr clamp3" onmouseenter="showNarrTip(event,'${s.id}')" onmouseleave="hideTip()" onmousemove="moveTip(event)">${s.narration}</div>
+          <div class="gcard-foot">${chips}</div>
+        </div>`;
+    }).join("");
+  }
+
+  function renderControlPanel(){
+    const p = $("controlPanel");
+    const activeGroup = groupById(activeGroupId);
+
+    const chips = groups.map(g => {
+      const c = groupCount(g.id);
+      const active = g.id === activeGroupId;
+      return `<div class="gchip ${active ? "active" : ""}" style="--chip-c:${g.color}" title="Clique para ativar · clique de novo para editar" onclick="selectGroup('${g.id}')">
+                <span class="dot" style="background:${g.color}"></span><span>${g.name}</span>
+                <span class="cnt">${c}</span>
+              </div>`;
+    }).join("");
+
+    const editControls = `
+      <button class="icon-btn" title="Renomear grupo e editar instrução geral" onclick="openGroupEditor('${activeGroupId}')">✎ Editar grupo</button>
+      <button class="icon-btn danger" title="Excluir grupo ativo" onclick="openDeleteConfirm('${activeGroupId}')">🗑 Excluir</button>`;
+
+    // sub-painéis (mutuamente exclusivos)
+    let subPanel = "";
+    if (editingGroupId){
+      const g = groupById(editingGroupId);
+      const chars = groupChars(editingGroupId);
+      subPanel = `
+        <div class="sub-panel">
+          <div class="cp-row">
+            <span class="cp-label">Editando grupo</span>
+            <span class="dedup-note">Salvo automaticamente — clique no chip do grupo (ou Esc) para fechar.</span>
+          </div>
+          <label class="ge-label">Nome do grupo
+            <input id="geName" class="ge-input" value="${g ? g.name : ""}" oninput="editorInput(event,'name')" />
+          </label>
+          <label class="ge-label">Instrução geral de continuidade (enviada à IA uma vez, para todas as cenas do grupo)
+            <textarea id="geInstr" class="ge-textarea" placeholder="Ex.: Manter a mesma roupa de São José e a luz de velas. Digite @ ou clique nos chips para chamar personagens." oninput="editorInput(event,'instruction')">${g ? g.instruction : ""}</textarea>
+          </label>
+          <div class="cp-row">
+            <span class="cp-label">Personagens do grupo</span>
+            <div class="char-chips">
+              ${chars.length ? chars.map(c => `<button class="char-chip" onclick="insertCharChip('${c}')"><span class="at">@</span>${c}</button>`).join("") : `<span class="empty-pill">Nenhum personagem identificado nas cenas deste grupo.</span>`}
+            </div>
+          </div>
+          <div class="cp-row">
+            <span class="cp-label">Cor</span>
+            <div class="swatches">${PALETTE.map(c => `<div class="swatch ${c === (g ? g.color : "") ? "sel" : ""}" style="background:${c}" onclick="setEditorColor('${c}')"></div>`).join("")}</div>
+          </div>
+          <div class="dedup-note">A instrução do grupo é enviada à IA uma única vez junto às cenas conectadas. Um @personagem já citado na instrução individual da cartela não é repetido.</div>
+        </div>`;
+    } else if (creatingGroup){
+      subPanel = `
+        <div class="sub-panel">
+          <div class="cp-row"><span class="cp-label">Novo grupo</span></div>
+          <label class="ge-label">Nome do grupo
+            <input id="newName" class="ge-input" value="${nextName()}" />
+          </label>
+          <div class="cp-row">
+            <span class="cp-label">Cor automática</span>
+            <div class="swatch sel" style="background:${nextColor()}"></div>
+          </div>
+          <div class="cp-row">
+            <button class="btn primary small" onclick="confirmCreateGroup()">Criar grupo</button>
+            <button class="btn ghost small" onclick="cancelCreateGroup()">Cancelar</button>
+          </div>
+        </div>`;
+    } else if (deletingGroupId){
+      const g = groupById(deletingGroupId);
+      const n = groupCount(deletingGroupId);
+      subPanel = `
+        <div class="sub-panel">
+          <div class="cp-row">
+            <span class="cp-label" style="color:var(--danger)">Excluir grupo</span>
+            <span>Excluir "${g ? g.name : ""}"?${n ? ` ${n} cena(s) deixarão este grupo (os demais grupos de cada cena são preservados).` : " Nenhuma cena conectada."}</span>
+          </div>
+          <div class="cp-row">
+            <button class="btn danger small" onclick="confirmDeleteGroup()">Excluir</button>
+            <button class="btn ghost small" onclick="cancelDeleteGroup()">Cancelar</button>
+          </div>
+        </div>`;
+    }
+
+    const filters = [["todas","Todas"],["ativo","No grupo ativo"],["conectadas","Conectadas"],["sem","Sem grupo"]]
+      .map(([k,label]) => `<button class="filter-btn ${filter===k?"on":""}" onclick="setFilter('${k}')">${label}</button>`).join("");
+
+    const densities = [["p","P"],["m","M"],["g","G"]]
+      .map(([k,label]) => `<button class="density-btn ${density===k?"on":""}" onclick="setDensity('${k}')">${label}</button>`).join("");
+
+    const warn = groupCount(activeGroupId) <= 1
+      ? `<div class="warn-note">${groupCount(activeGroupId)} cena — marque ao menos mais 1 para compartilhar continuidade.</div>`
+      : "";
+
+    p.innerHTML = `
+      <div class="cp-row">
+        <span class="cp-label">Grupo ativo</span>
+        <div class="group-chips">${chips}</div>
+        <button class="btn" onclick="openCreateGroup()">＋ Novo grupo</button>
+        <span class="seg-group">${editControls}</span>
+      </div>
+      ${subPanel}
+      <div class="cp-row">
+        <span class="cp-label">Filtro</span>${filters}
+        <span class="spacer"></span>
+        <span class="cp-label">Densidade</span>${densities}
+        ${hasSessionChanges() ? `<button class="btn ghost" onclick="revertSession()">Desfazer sessão</button>` : ""}
+        <button class="btn primary" onclick="exitGridCommit()">Concluir</button>
+      </div>
+      ${warn}`;
+  }
+
+  function render(){
+    const list = $("listView"), grid = $("gridView"), btn = $("btnConnect");
+    if (mode === "list"){
+      list.classList.remove("hidden"); grid.classList.add("hidden"); btn.classList.remove("hidden"); renderList();
+    } else {
+      list.classList.add("hidden"); grid.classList.remove("hidden"); btn.classList.add("hidden"); renderGrid();
+    }
+  }
+
+  // ============================================================
+  //  Sessão grade (commit / cancel)
+  // ============================================================
+  function enterGrid(){
+    baseline = cloneState();
+    lastClickedIndex = null;
+    editingGroupId = null; creatingGroup = false; deletingGroupId = null;
+    mode = "grid";
+    render();
+  }
+  function exitGridCommit(){
+    mode = "list";
+    editingGroupId = null; creatingGroup = false; deletingGroupId = null;
+    render();
+    toast("Voltando às cartelas maiores.");
+  }
+  function exitGridCancel(){
+    mode = "list";
+    editingGroupId = null; creatingGroup = false; deletingGroupId = null;
+    render();
+    toast("Saindo da grade.");
+  }
+  function hasSessionChanges(){
+    if (!baseline) return false;
+    const key = (grp, scn) => JSON.stringify({ g: grp.map(x => ({id:x.id, name:x.name, color:x.color, instruction:x.instruction})), s: scn.map(x => ({id:x.id, groupIds:x.groupIds})) });
+    return key(baseline.groups, baseline.scenes) !== key(groups, scenes);
+  }
+  function revertSession(){
+    if (!baseline) return;
+    restoreState(baseline);
+    render();
+    toast("Alterações de conexão desta sessão revertidas.", "warn");
+  }
+  function openGridFromPill(gid){ activeGroupId = gid; enterGrid(); }
+  function selectGroup(gid){
+    if (gid === activeGroupId){
+      // clique no grupo já ativo: alterna a edição (2º abre, 3º fecha)
+      if (editingGroupId === gid){ closeGroupEditor(); }
+      else { openGroupEditor(gid); }
+    } else {
+      activeGroupId = gid;
+      editingGroupId = null; creatingGroup = false; deletingGroupId = null;
+      render();
+    }
+  }
+
+  // ============================================================
+  //  Marcar / desmarcar cenas
+  // ============================================================
+  function setMembership(sceneId, gid, inGroup){
+    const s = sceneById(sceneId);
+    if (!s) return;
+    if (inGroup){ if (!s.groupIds.includes(gid)) s.groupIds.push(gid); }
+    else { s.groupIds = s.groupIds.filter(x => x !== gid); }
+  }
+  function toggleScene(ev, id){
+    ev.stopPropagation();
+    const idx = scenes.findIndex(s => s.id === id);
+    if (idx < 0) return;
+    const targetState = !scenes[idx].groupIds.includes(activeGroupId);
+    if (ev.shiftKey && lastClickedIndex !== null){
+      const a = Math.min(lastClickedIndex, idx), b = Math.max(lastClickedIndex, idx);
+      for (let i = a; i <= b; i++) setMembership(scenes[i].id, activeGroupId, targetState);
+    } else {
+      setMembership(id, activeGroupId, targetState);
+    }
+    lastClickedIndex = idx;
+    render();
+  }
+  function removeFromGroup(ev, sceneId, gid){
+    ev.stopPropagation();
+    setMembership(sceneId, gid, false);
+    render();
+  }
+
+  // ============================================================
+  //  Novo grupo (inline)
+  // ============================================================
+  function openCreateGroup(){ creatingGroup = true; editingGroupId = null; deletingGroupId = null; render(); }
+  function cancelCreateGroup(){ creatingGroup = false; render(); }
+  function confirmCreateGroup(){
+    const input = $("newName");
+    const name = (input.value || "").trim() || nextName();
+    const g = { id: "group-" + Date.now(), name, color: nextColor(), instruction: "", description: "" };
+    groups.push(g);
+    activeGroupId = g.id;
+    creatingGroup = false;
+    render();
+    toast(`Grupo "${g.name}" criado.`);
+  }
+
+  // ============================================================
+  //  Editor de grupo (renomear + cor + instrução geral)
+  // ============================================================
+  function openGroupEditor(gid){
+    const g = groupById(gid);
+    if (!g) return;
+    editingGroupId = gid;
+    creatingGroup = false; deletingGroupId = null;
+    render();
+  }
+  function closeGroupEditor(){ editingGroupId = null; render(); }
+  function editorInput(ev, field){
+    const g = groupById(editingGroupId);
+    if (!g) return;
+    if (field === "name") g.name = ev.target.value;
+    else g.instruction = ev.target.value;
+  }
+  function setEditorColor(color){
+    const g = groupById(editingGroupId);
+    if (g) g.color = color;
+    render();
+  }
+  function insertCharChip(mention){
+    const ta = $("geInstr");
+    if (!ta) return;
+    const token = "@" + mention + " ";
+    const s = ta.selectionStart ?? ta.value.length;
+    const e = ta.selectionEnd ?? s;
+    ta.value = ta.value.slice(0, s) + token + ta.value.slice(e);
+    const g = groupById(editingGroupId);
+    if (g) g.instruction = ta.value;
+    ta.focus();
+    const pos = s + token.length;
+    ta.setSelectionRange(pos, pos);
+  }
+
+  // ============================================================
+  //  Excluir grupo (inline)
+  // ============================================================
+  function openDeleteConfirm(gid){ deletingGroupId = gid; editingGroupId = null; creatingGroup = false; render(); }
+  function cancelDeleteGroup(){ deletingGroupId = null; render(); }
+  function confirmDeleteGroup(){
+    const gid = deletingGroupId;
+    const g = groupById(gid);
+    deletingGroupId = null;
+    if (gid){
+      groups = groups.filter(x => x.id !== gid);
+      scenes.forEach(s => { s.groupIds = s.groupIds.filter(x => x !== gid); });
+      if (activeGroupId === gid) activeGroupId = groups[0] ? groups[0].id : null;
+      toast(`Grupo "${g ? g.name : ""}" excluído.`, "warn");
+    }
+    render();
+  }
+
+  // ============================================================
+  //  Filtro / densidade
+  // ============================================================
+  function setFilter(f){ filter = f; render(); }
+  function setDensity(d){
+    density = d;
+    const map = { p:"150px", m:"200px", g:"280px" };
+    document.documentElement.style.setProperty("--col-min", map[d]);
+    render();
+  }
+
+  // ============================================================
+  //  Tooltip / Toast
+  // ============================================================
+  function showTip(ev, sceneId, gid){
+    const g = groupById(gid), s = sceneById(sceneId);
+    if (!g || !s) return;
+    const nums = connectedNumbers(sceneId, gid);
+    const sub = nums.length ? `Conectada às cenas ${nums.join(", ")}` : "Apenas esta cena por enquanto";
+    const el = $("tooltip");
+    el.innerHTML = `<div class="tip-name"><span style="color:${g.color}">●</span> ${g.name}</div><div class="tip-sub">${sub}</div>`;
+    el.classList.remove("hidden");
+    positionTip(ev);
+  }
+  function showNarrTip(ev, sceneId){
+    const s = sceneById(sceneId);
+    if (!s) return;
+    const el = $("tooltip");
+    el.innerHTML = `<div class="tip-name">Narração completa</div><div class="tip-full">${s.narration}</div>`;
+    el.classList.remove("hidden");
+    positionTip(ev);
+  }
+  function moveTip(ev){ positionTip(ev); }
+  function positionTip(ev){
+    const el = $("tooltip");
+    const pad = 12;
+    let x = ev.clientX + pad, y = ev.clientY + pad;
+    const r = el.getBoundingClientRect();
+    if (x + r.width > window.innerWidth - 8) x = ev.clientX - r.width - pad;
+    if (y + r.height > window.innerHeight - 8) y = ev.clientY - r.height - pad;
+    el.style.left = x + "px"; el.style.top = y + "px";
+  }
+  function hideTip(){ $("tooltip").classList.add("hidden"); }
+
+  let toastTimer = null;
+  function toast(msg, kind){
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast " + (kind || "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  // ============================================================
+  //  Teclado
+  // ============================================================
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && mode === "grid"){
+      // Esc fecha primeiro qualquer painel inline; sem painel, cancela a sessão
+      if (editingGroupId){ closeGroupEditor(); }
+      else if (creatingGroup){ cancelCreateGroup(); }
+      else if (deletingGroupId){ cancelDeleteGroup(); }
+      else { exitGridCancel(); }
+    }
+  });
+
+  // ============================================================
+  //  Expor ao escopo global (handlers inline)
+  // ============================================================
+  window.enterGrid = enterGrid;
+  window.exitGridCommit = exitGridCommit;
+  window.exitGridCancel = exitGridCancel;
+  window.revertSession = revertSession;
+  window.openGridFromPill = openGridFromPill;
+  window.selectGroup = selectGroup;
+  window.toggleScene = toggleScene;
+  window.removeFromGroup = removeFromGroup;
+  window.openCreateGroup = openCreateGroup;
+  window.cancelCreateGroup = cancelCreateGroup;
+  window.confirmCreateGroup = confirmCreateGroup;
+  window.openGroupEditor = openGroupEditor;
+  window.editorInput = editorInput;
+  window.setEditorColor = setEditorColor;
+  window.insertCharChip = insertCharChip;
+  window.closeGroupEditor = closeGroupEditor;
+  window.openDeleteConfirm = openDeleteConfirm;
+  window.cancelDeleteGroup = cancelDeleteGroup;
+  window.confirmDeleteGroup = confirmDeleteGroup;
+  window.setFilter = setFilter;
+  window.setDensity = setDensity;
+  window.showTip = showTip;
+  window.showNarrTip = showNarrTip;
+  window.moveTip = moveTip;
+  window.hideTip = hideTip;
+
+  // inicial
+  render();
+</script>
+</body>
+</html>

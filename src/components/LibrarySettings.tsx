@@ -4,8 +4,9 @@ import { LIBRARY_LABELS, sameLibraryEntry, styleToLibraryEntry, type LibraryEntr
 import { libraryRequest } from "../lib/useLibrary";
 import type { ArtisticStyle } from "../types";
 import AssetReferenceImages, { AssetThumbnail } from "./AssetReferenceImages";
-import { libraryImageData } from "../lib/assetImages";
-import { libraryImageRefs } from "../lib/sceneAssets";
+import { requestAssetRefs } from "../lib/assetImages";
+import { libraryCandidates } from "../lib/referenceSelection";
+import { assetReferenceManifest } from "../lib/sceneAssets";
 
 const inputClass = "w-full bg-[#0a0a0a] border border-[#333] rounded px-3 py-2 text-xs text-stone-200 focus:border-[#D4AF37] focus:outline-none";
 const buttonClass = "inline-flex items-center justify-center gap-1.5 rounded border border-[#444] px-3 py-2 text-xs text-stone-200 hover:border-[#D4AF37] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer";
@@ -102,7 +103,11 @@ export default function LibrarySettings({ state, loadError, adopt, reload, defau
   const generateSheet = (versionId?: string) => work(async () => {
     if (!draft) return;
     const version = draft.versions.find(v => v.id === versionId);
-    const references = await Promise.all(libraryImageRefs(draft, versionId).map(async image => ({ url: await libraryImageData(image), role: "asset_reference", label: `${draft.name}: ${image.purpose} — ${image.name}` })));
+    const references = assetReferenceManifest(await requestAssetRefs([{
+      id: draft.id, sourceId: draft.id, mention: draft.id, kind: draft.kind, name: draft.name,
+      description: draft.description, versionId, versionName: version?.name,
+      referenceImages: libraryCandidates(draft, versionId), overrides: { instructions: "", referenceImages: [] },
+    }], true, state?.entries || [], 0, { maxPerAsset: 4, fillSamePurpose: true }));
     const views = draft.kind === "character" ? "Show the SAME character in three complete full-body views: front, three-quarter, and profile. Identical face, age, anatomy and outfit in all views. Neutral uncluttered background, even light, equal scale, feet and head fully visible."
       : draft.kind === "object" ? "Show the SAME object from front, side and three-quarter angles, consistent proportions and materials, neutral background, all edges fully visible."
       : "Create a location reference study: one wide establishing view and two architectural/detail views of the SAME place, consistent layout, materials and geography.";

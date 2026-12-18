@@ -1,3 +1,4 @@
+import { fetchProviderCatalog, resolveProviderApiKey } from "./server/modelCatalog";
 import { buildTranscriptionForm, clampAudioBufferForOpenAi, prepareWavChunksForOpenAi, isWhisperHallucinationText } from "./server/audioTranscription";
 import express from "express";
 import path from "path";
@@ -11,6 +12,7 @@ import { projectRoutes, projectRepository } from "./server/projectRoutes";
 import { libraryRoutes } from "./server/libraryRoutes";
 import { readSceneAssetRefs } from "./server/sceneAssets";
 import { appendAssetContinuity, assetReferenceManifest, assetContinuityBlock } from "./src/lib/sceneAssets";
+import { buildGroupContinuityContext, deduplicateAssetRefsByMention } from "./src/lib/sceneConnections";
 import { confinedFile } from "./server/projectRepository";
 import { resolvePromptModelRouting } from "./src/lib/batchGenerationUtils";
 
@@ -271,7 +273,7 @@ app.post("/api/storyboard/autosave", (req, res) => {
       projectName: projectName || "Meu Storyboard",
       scriptText: scriptText || "",
       scriptReferenceImage: scriptReferenceImage || null,
-      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : [],
+      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : undefined,
       selectedStyle: selectedStyle || "auto",
       consecutiveNumbering: consecutiveNumbering !== undefined ? consecutiveNumbering : true,
       enabledPromptModels: Array.isArray(enabledPromptModels) ? enabledPromptModels : undefined,
@@ -388,7 +390,7 @@ app.post("/api/storyboard/session", (req, res) => {
       projectName: projectName || "Meu Storyboard",
       scriptText: scriptText || "",
       scriptReferenceImage: scriptReferenceImage || null,
-      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : [],
+      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : undefined,
       selectedStyle: selectedStyle || "auto",
       consecutiveNumbering: consecutiveNumbering !== undefined ? consecutiveNumbering : true,
       diaryDate: diaryDate || "",
@@ -599,7 +601,7 @@ app.post("/api/storyboard/projects/save", (req, res) => {
       projectName: projectName || safeFolder,
       scriptText: scriptText || "",
       scriptReferenceImage: scriptReferenceImage || null,
-      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : [],
+      connectionGroups: Array.isArray(connectionGroups) ? connectionGroups : undefined,
       selectedStyle: selectedStyle || "auto",
       consecutiveNumbering: consecutiveNumbering !== undefined ? consecutiveNumbering : true,
       diaryDate: diaryDate || "",
@@ -671,25 +673,36 @@ app.get("/api/storyboard/proxy-image", async (req, res) => {
   }
 });
 
+function resolveServerApiKey(provider: "gemini" | "openai", req?: express.Request, explicitKey?: string): string {
+  const config = loadUserConfig();
+  if (provider === "gemini") {
+    return resolveProviderApiKey({
+      headerKey: req?.get("x-gemini-key") || explicitKey,
+      storedKey: config?.customGeminiKey,
+      envKey: process.env.GEMINI_API_KEY,
+    });
+  }
+  return resolveProviderApiKey({
+    headerKey: req?.get("x-openai-key") || explicitKey,
+    storedKey: config?.customOpenAiKey,
+    envKey: process.env.OPENAI_API_KEY,
+  });
+}
+
 // Lazy init of Gemini API Client to prevent startup failure if key is missing
 let aiClient: GoogleGenAI | null = null;
 function getGeminiClient(customApiKey?: string): GoogleGenAI {
-  const config = loadUserConfig();
-  const effectiveKey = (customApiKey && customApiKey.trim()) || config.customGeminiKey || process.env.GEMINI_API_KEY;
-
-  if (effectiveKey && effectiveKey.trim()) {
-    const cleanedKey = effectiveKey.trim().replace(/^["']|["']$/g, "");
-    if (cleanedKey) {
-      return new GoogleGenAI({
-        apiKey: cleanedKey,
-        httpOptions: {
-          headers: {
-            "User-Agent": "aistudio-build",
-          },
-          timeout: 600000,
+  const cleanedKey = resolveServerApiKey("gemini", undefined, customApiKey);
+  if (cleanedKey) {
+    return new GoogleGenAI({
+      apiKey: cleanedKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
         },
-      });
-    }
+        timeout: 600000,
+      },
+    });
   }
 
   throw new Error("A chave GEMINI_API_KEY está ausente no ambiente do servidor. Por favor, insira sua chave de API do Google Gemini (ex: AIzaSy...) no painel de Configurações.");
@@ -1518,134 +1531,19 @@ ${rawText}
   }
 });
 
-// Endpoint to list dynamically available Gemini and OpenAI models (both prompt/text and image/imagen)
+// Account model discovery and public pricing are separate, independently reported checks.
 app.get("/api/storyboard/available-models", async (req, res) => {
-  const customApiKey = req.query.customApiKey as string || "";
-  const openAiKey = req.query.openAiKey as string || "";
-  
-  const activeGeminiKey = (req.headers["x-gemini-key"] as string) || customApiKey || process.env.GEMINI_API_KEY || "";
-  const activeOpenAiKey = (req.headers["x-openai-key"] as string) || openAiKey || process.env.OPENAI_API_KEY || "";
-
-  const geminiTextModels: string[] = [];
-  const geminiImageModels: string[] = [];
-  const geminiAudioModels: string[] = [];
-  const openAiTextModels: string[] = [];
-  const openAiImageModels: string[] = [];
-  const openAiAudioModels: string[] = [];
-
-  if (activeGeminiKey && activeGeminiKey.trim()) {
-    try {
-      const ai = getGeminiClient(activeGeminiKey);
-      const list = await ai.models.list();
-      if (list && Array.isArray(list)) {
-        list.forEach((m: any) => {
-          if (m.name) {
-            const name = m.name.replace(/^models\//, "");
-            // Filter text generation models (and audio for Gemini since they are multimodal)
-            if (name.includes("gemini") && !name.includes("vision") && !name.includes("embed")) {
-              geminiTextModels.push(name);
-              geminiAudioModels.push(name); // Gemini uses its text models for multimodal audio
-            }
-            // Filter image models
-            if (name.includes("imagen")) {
-              geminiImageModels.push(name);
-            }
-          }
-        });
-      }
-    } catch (err) {
-      console.warn("[Gemini API] Failed to list models dynamically, using defaults:", err);
-    }
-  }
-
-  // Fallback defaults for Gemini
-  if (geminiTextModels.length === 0) {
-    geminiTextModels.push(
-      "gemini-3.6-flash",
-      "gemini-3.5-flash",
-      "gemini-3.5-pro",
-      "gemini-2.5-flash",
-      "gemini-2.5-pro",
-      "gemini-2.0-flash-lite",
-      "gemini-1.5-flash",
-      "gemini-1.5-pro"
-    );
-  }
-  if (geminiImageModels.length === 0) {
-    geminiImageModels.push(
-      "imagen-3.0-generate-002",
-      "imagen-3.0-fast-001"
-    );
-  }
-
-  if (activeOpenAiKey && activeOpenAiKey.trim()) {
-    try {
-      const response = await fetch("https://api.openai.com/v1/models", {
-        headers: { "Authorization": `Bearer ${activeOpenAiKey}` }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        if (data && Array.isArray(data.data)) {
-          data.data.forEach((m: any) => {
-            const id = m.id || "";
-            if (id.includes("whisper") || id.includes("transcribe")) {
-              openAiAudioModels.push(id);
-            } else if (id.includes("image") || id.startsWith("dall-e")) {
-              openAiImageModels.push(id);
-            } else if (id.startsWith("gpt-") || id.startsWith("o1") || id.startsWith("o3") || id.startsWith("chatgpt")) {
-              openAiTextModels.push(id);
-            }
-          });
-        }
-      }
-    } catch (err) {
-      console.warn("[OpenAI API] Failed to list models dynamically, using defaults:", err);
-    }
-  }
-
-  // Fallback defaults for OpenAI
-  if (openAiTextModels.length === 0) {
-    openAiTextModels.push(
-      "gpt-4o-mini",
-      "gpt-4o",
-      "gpt-5",
-      "gpt-5-pro",
-      "gpt-5-mini",
-      "gpt-5.6-luna",
-      "gpt-5.6-terra",
-      "gpt-5.6-sol",
-      "o1",
-      "o1-mini",
-      "o3-mini"
-    );
-  }
-  if (openAiImageModels.length === 0) {
-    openAiImageModels.push(
-      "gpt-image-2",
-      "gpt-image-1.5",
-      "gpt-image-1",
-      "gpt-image-1-mini",
-      "dall-e-3",
-      "dall-e-2"
-    );
-  }
-
-  if (openAiAudioModels.length === 0) {
-    openAiAudioModels.push("whisper-1");
-  }
-
-  res.json({
-    gemini: {
-      text: [...new Set(geminiTextModels)].sort(),
-      image: [...new Set(geminiImageModels)].sort(),
-      audio: [...new Set(geminiAudioModels)].sort()
-    },
-    openai: {
-      text: [...new Set(openAiTextModels)].sort(),
-      image: [...new Set(openAiImageModels)].sort(),
-      audio: [...new Set(openAiAudioModels)].sort()
-    }
-  });
+  const provider = req.query.provider || "all";
+  if (!["gemini", "openai", "all"].includes(String(provider))) { res.status(400).json({ error: "Provedor inválido." }); return; }
+  const selected = provider === "all" ? ["gemini", "openai"] as const : [provider as "gemini" | "openai"];
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const results = await Promise.all(selected.map(async name => {
+      const key = resolveServerApiKey(name, req);
+      return [name, await fetchProviderCatalog(name, key, req.query.refreshPrices === "1")] as const;
+    }));
+    res.json(Object.fromEntries(results));
+  } catch { res.status(502).json({ error: "Não foi possível concluir a consulta." }); }
 });
 
 function sanitizeProjectName(name?: string): string {
@@ -2206,7 +2104,7 @@ app.get("/api/storyboard/logs", (req, res) => {
 
 app.post("/api/storyboard/regenerate-scene", async (req, res) => {
   let sceneAssetRefs;
-  try { sceneAssetRefs = readSceneAssetRefs(req.body.assetRefs); }
+  try { sceneAssetRefs = deduplicateAssetRefsByMention(readSceneAssetRefs(req.body.assetRefs)); }
   catch (err: any) { return res.status(400).json({ error: err.message }); }
   const { 
     text, 
@@ -2219,6 +2117,8 @@ app.post("/api/storyboard/regenerate-scene", async (req, res) => {
     promptTargetTool,
     customApiKey,
     connectedScenes,
+    connectedGroups,
+    supersededGroupMentions,
     stylePrompt
   } = req.body;
 
@@ -2253,18 +2153,13 @@ You MUST strictly incorporate and prioritize this concept or correction constrai
 
   let toolGuidance = `OPTIMIZATION FOCUS: Format and tailor this prompt for the image generation engine "${promptTargetTool || "Nano Banana"}". Emphasize compatible cues, weight tags, or structures ideal for ${promptTargetTool || "Nano Banana"}.`;
 
-  let connectedContext = "";
-  if (Array.isArray(connectedScenes) && connectedScenes.length > 0) {
-    connectedContext = `\n\nCRITICAL VISUAL CONTINUITY & NARRATIVE CONSISTENCY CONSTRAINTS (SAME GROUP CONTEXT):
-This scene belongs to a group of connected scenes designed to share character designs, lighting setups, location assets, and visual styles to guarantee aesthetic continuity.
-Ensure the clothing style, hair, skin features, props, facial structures, color palette, and location details are aligned with these scenes:
-` + connectedScenes.map((s: any, i: number) => {
-      return `- Connected Scene #${s.sceneNumber || (i+1)}:
-  Narration: "${s.text || ""}"
-  Visual Description: "${s.description || ""}"
-  Image Prompt: "${s.prompt || ""}"`;
-    }).join("\n");
-  }
+  const connectedContext = buildGroupContinuityContext({
+    connectedScenes,
+    connectedGroups,
+    individualGuidelines: safeGuidelines,
+    assetRefs: sceneAssetRefs,
+    supersededMentions: supersededGroupMentions,
+  });
 
   const userPromptText = appendAssetContinuity(`Generate a fresh, high-quality visual description (written in Brazilian Portuguese (PT-BR) ONLY) and a detailed English image prompt for this storyboard segment narration.
 
@@ -2403,7 +2298,7 @@ ${toolGuidance}${connectedContext}`, sceneAssetRefs);
 // AI Chat Editor for interactive script modifications and art direction chats
 app.post("/api/storyboard/chat-edit", async (req, res) => {
   let sceneAssetRefs;
-  try { sceneAssetRefs = readSceneAssetRefs(req.body.assetRefs); }
+  try { sceneAssetRefs = deduplicateAssetRefsByMention(readSceneAssetRefs(req.body.assetRefs)); }
   catch (err: any) { return res.status(400).json({ error: err.message }); }
   const {
     sceneText,
@@ -2415,7 +2310,10 @@ app.post("/api/storyboard/chat-edit", async (req, res) => {
     visualInstructionImage,
     currentImageUrl,
     customApiKey,
-    connectedScenes
+    connectedScenes,
+    connectedGroups,
+    supersededGroupMentions,
+    generationGuidelines
   } = req.body;
 
   if (!userMessage || typeof userMessage !== "string" || !userMessage.trim()) {
@@ -2438,18 +2336,13 @@ app.post("/api/storyboard/chat-edit", async (req, res) => {
         .join("\n")
     : "";
 
-  let connectedContext = "";
-  if (Array.isArray(connectedScenes) && connectedScenes.length > 0) {
-    connectedContext = `\n\nCRITICAL VISUAL CONTINUITY & NARRATIVE CONSISTENCY CONSTRAINTS (SAME GROUP CONTEXT):
-This scene belongs to a group of connected scenes designed to share character designs, lighting setups, location assets, and visual styles to guarantee aesthetic continuity.
-Ensure the clothing style, hair, skin features, props, facial structures, color palette, and location details are aligned with these scenes:
-` + connectedScenes.map((s: any, i: number) => {
-      return `- Connected Scene #${s.sceneNumber || (i+1)}:
-  Narration: "${s.text || ""}"
-  Visual Description: "${s.description || ""}"
-  Image Prompt: "${s.prompt || ""}"`;
-    }).join("\n");
-  }
+  const connectedContext = buildGroupContinuityContext({
+    connectedScenes,
+    connectedGroups,
+    individualGuidelines: [typeof generationGuidelines === "string" ? generationGuidelines : "", userMessage].filter(Boolean).join("\n"),
+    assetRefs: sceneAssetRefs,
+    supersededMentions: supersededGroupMentions,
+  });
 
   const systemPrompt = `You are an elite Art Director and Visual Editor specializing in religious, contemplative and human daily reflections.
 You are helping the user refine a single scene's visual content through a conversational chat thread.

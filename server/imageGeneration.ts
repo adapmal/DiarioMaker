@@ -1,4 +1,5 @@
 import type { GoogleGenAI, Part } from "@google/genai";
+import { IMAGE_MODEL_ALIASES } from "../src/lib/modelCatalog";
 
 export type ReferenceImageRole = "base" | "annotation_map" | "general_reference" | "annotation_reference" | "asset_reference";
 
@@ -39,11 +40,7 @@ export class ImageRequestError extends Error {
 }
 
 // Legacy UI labels have explicit mappings. Explicit provider IDs are never substituted.
-const legacyGoogleModels: Record<string, string> = {
-  nano_banana: "gemini-2.5-flash-image",
-  nano_banana_pro: "gemini-3-pro-image",
-  nano_banana_2: "gemini-3.1-flash-image",
-};
+const legacyGoogleModels = IMAGE_MODEL_ALIASES;
 
 export function resolveImageModel(requested: unknown, defaultOpenAiModel = "gpt-image-2") {
   if (requested !== undefined && typeof requested !== "string") {
@@ -57,7 +54,7 @@ export function resolveImageModel(requested: unknown, defaultOpenAiModel = "gpt-
   }
   if (explicitOpenAi) throw new ImageRequestError(`Modelo OpenAI de imagem não reconhecido: ${model}`);
   const googleModel = legacyGoogleModels[model] || model;
-  if (!/^(gemini-[\w.-]*image[\w.-]*|imagen-[\w.-]+)$/.test(googleModel)) {
+  if (!/^(gemini-[\w.-]*image[\w.-]*|gemini-nano-banana-[\w.-]+|imagen-[\w.-]+)$/.test(googleModel)) {
     throw new ImageRequestError(`Selecione um modelo de imagem válido: ${value}`);
   }
   return { provider: "google" as const, model: googleModel };

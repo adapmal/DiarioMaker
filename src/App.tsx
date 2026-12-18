@@ -1,9 +1,30 @@
+import { useModelCatalog } from "./lib/useModelCatalog";
+import { sortModels, buildGeminiImageModelChoices, isImageModelChoiceEnabled, toggleImageModelSelection } from "./lib/modelCatalog";
+import ModelCatalogStatus from "./components/ModelCatalogStatus";
 import { sceneDisplayNumber } from "./lib/sceneNumber";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import JSZip from "jszip";
 import { StoryboardScene, StylePreference, ArchivedImage, ConnectionGroup, ArtisticStyle, ImageVersion, VisualAnnotation, VisualMarkerDraft, VisualReferenceImage, VisualStudioAttempt } from "./types";
 import ScriptInputArea from "./components/ScriptInputArea";
 import StoryboardCard from "./components/StoryboardCard";
+import SceneConnectionGrid from "./components/SceneConnectionGrid";
+import {
+  buildGroupContinuityContext,
+  captureConnectionSnapshot,
+  cloneConnectionGroupIds,
+  createDefaultConnectionGroups,
+  getConnectedScenesForScene,
+  getSceneGroupIds,
+  getSharedGroupsForScene,
+  hasConnectionDraftChanges,
+  mergeConnectionGroupIds,
+  resolveGroupInheritedAssetRefs,
+  resolveProjectConnectionGroups,
+  restoreConnectionSnapshot,
+  sanitizeAssetRefsForHistory,
+  withSceneGroupIds,
+  type ConnectionDraftSnapshot,
+} from "./lib/sceneConnections";
 import { SAMPLE_SCRIPTS } from "./data/samples";
 import { generateFCPXML, generateVegasXML, generateEDL, alignAudioToExistingScenes, getSceneFilename, TimedWord } from "./lib/timecodeUtils";
 import {
@@ -258,70 +279,6 @@ export const sanitizeArchiveArray = (items: ArchivedImage[]): ArchivedImage[] =>
   return Array.from(keyMap.values());
 };
 
-interface ModelPriceInfo {
-  priceRank: number;
-  priceLabel: string;
-  updatedAt: string;
-}
-
-const MODEL_PRICES: Record<string, ModelPriceInfo> = {
-  // Gemini Prompt Models
-  "gemini-2.0-flash-lite": { priceRank: 1, priceLabel: "$0.075 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-2.5-flash": { priceRank: 2, priceLabel: "$0.10 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-3.5-flash": { priceRank: 3, priceLabel: "$0.15 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-3.6-flash": { priceRank: 4, priceLabel: "$0.15 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-1.5-flash": { priceRank: 5, priceLabel: "$0.15 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-2.5-pro": { priceRank: 6, priceLabel: "$1.25 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-3.5-pro": { priceRank: 7, priceLabel: "$1.25 / 1M tokens", updatedAt: "06/08/2026" },
-  "gemini-1.5-pro": { priceRank: 8, priceLabel: "$1.25 / 1M tokens", updatedAt: "06/08/2026" },
-
-  // Gemini Image Models
-  "imagen-3.0-fast-001": { priceRank: 1, priceLabel: "$0.02 / imagem", updatedAt: "06/08/2026" },
-  "imagen-3.0-generate-002": { priceRank: 2, priceLabel: "$0.03 / imagem", updatedAt: "06/08/2026" },
-  "nano_banana": { priceRank: 1, priceLabel: "Gratuito (Shared)", updatedAt: "06/08/2026" },
-  "nano_banana_pro": { priceRank: 2, priceLabel: "Gratuito (High Contrast)", updatedAt: "06/08/2026" },
-  "nano_banana_2": { priceRank: 3, priceLabel: "Gratuito (Fine Art)", updatedAt: "06/08/2026" },
-
-  // OpenAI Prompt Models
-  "gpt-5-nano": { priceRank: 1, priceLabel: "$0.05 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5-nano-2025-08-07": { priceRank: 2, priceLabel: "$0.05 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-4o-mini": { priceRank: 3, priceLabel: "$0.15 / 1M tokens", updatedAt: "06/08/2026" },
-  "o3-mini": { priceRank: 4, priceLabel: "$1.10 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5-mini": { priceRank: 5, priceLabel: "$1.50 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-4o": { priceRank: 6, priceLabel: "$2.50 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5.2": { priceRank: 7, priceLabel: "$2.50 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5.6-terra": { priceRank: 8, priceLabel: "$3.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5.6-luna": { priceRank: 9, priceLabel: "$3.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5.6-sol": { priceRank: 10, priceLabel: "$3.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "o1-mini": { priceRank: 11, priceLabel: "$3.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5": { priceRank: 12, priceLabel: "$5.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "gpt-5-pro": { priceRank: 13, priceLabel: "$10.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "o1": { priceRank: 14, priceLabel: "$15.00 / 1M tokens", updatedAt: "06/08/2026" },
-  "o1-pro": { priceRank: 15, priceLabel: "$60.00 / 1M tokens", updatedAt: "06/08/2026" },
-
-  // OpenAI Image Models
-  "gpt-image-1-mini": { priceRank: 1, priceLabel: "$0.01 / imagem", updatedAt: "06/08/2026" },
-  "dall-e-2": { priceRank: 2, priceLabel: "$0.02 / imagem", updatedAt: "06/08/2026" },
-  "gpt-image-1": { priceRank: 3, priceLabel: "$0.03 / imagem", updatedAt: "06/08/2026" },
-  "chatgpt-image-latest": { priceRank: 4, priceLabel: "$0.04 / imagem", updatedAt: "06/08/2026" },
-  "dall-e-3": { priceRank: 5, priceLabel: "$0.04 / imagem", updatedAt: "06/08/2026" },
-  "gpt-image-1.5": { priceRank: 6, priceLabel: "$0.05 / imagem", updatedAt: "06/08/2026" },
-  "gpt-image-2": { priceRank: 7, priceLabel: "$0.06 / imagem", updatedAt: "06/08/2026" },
-  "gpt-image-2-2026-04-21": { priceRank: 8, priceLabel: "$0.06 / imagem", updatedAt: "06/08/2026" }
-};
-
-function getModelPriceInfo(modelId: string): ModelPriceInfo {
-  const cleanId = modelId.replace(/^openai:/, "");
-  return MODEL_PRICES[cleanId] || { priceRank: 99, priceLabel: "Preço sob consulta", updatedAt: "06/08/2026" };
-}
-
-function sortByPrice(models: string[]): string[] {
-  return [...models].sort((a, b) => {
-    const priceA = getModelPriceInfo(a).priceRank;
-    const priceB = getModelPriceInfo(b).priceRank;
-    return priceA - priceB;
-  });
-}
 
 export default function App() {
   const [scenes, setScenes] = useState<StoryboardScene[]>(() => {
@@ -394,27 +351,30 @@ export default function App() {
   const [cacheSizeMB, setCacheSizeMB] = useState<number>(0);
   const [isHydrating, setIsHydrating] = useState<boolean>(true);
 
-  const [history, setHistory] = useState<StoryboardScene[][]>([]);
-  const [redoStack, setRedoStack] = useState<StoryboardScene[][]>([]);
+  type HistorySnapshot = { scenes: StoryboardScene[]; connectionGroups: ConnectionGroup[] };
+  const [history, setHistory] = useState<HistorySnapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
   // Immutable image references can be shared by Undo snapshots without truncating version history.
-  const sanitizeSnapshot = (sceneList: StoryboardScene[]): StoryboardScene[] => {
-    return sceneList.map(s => ({ ...s }));
-  };
+  const sanitizeSnapshot = (sceneList: StoryboardScene[], groupList: ConnectionGroup[] = connectionGroups): HistorySnapshot => ({
+    scenes: sceneList.map(s => ({ ...s })),
+    connectionGroups: groupList.map(g => ({ ...g })),
+  });
 
-  // Push current scenes to undo history stack right before modifications (capped at 12 steps)
-  const pushToHistory = (customScenes?: StoryboardScene[]) => {
-    const snapshot = sanitizeSnapshot(customScenes || scenes);
+  // Push current scenes & connection groups to undo history stack right before modifications (capped at 12 steps)
+  const pushToHistory = (customScenes?: StoryboardScene[], customGroups?: ConnectionGroup[]) => {
+    const snapshot = sanitizeSnapshot(customScenes || scenes, customGroups || connectionGroups);
     setHistory((prevHistory) => [...prevHistory.slice(-11), snapshot]);
     setRedoStack([]); // Clear redo stack on new action
   };
 
-  // Revert the last modification on storyboard scenes
+  // Revert the last modification on storyboard scenes & connection groups
   const handleUndo = () => {
     if (history.length === 0) return;
     const previous = history[history.length - 1];
-    setRedoStack((prevRedo) => [...prevRedo.slice(-11), sanitizeSnapshot(scenes)]);
-    setScenes(previous);
+    setRedoStack((prevRedo) => [...prevRedo.slice(-11), sanitizeSnapshot(scenes, connectionGroups)]);
+    setScenes(previous.scenes);
+    setConnectionGroups(previous.connectionGroups);
     setHistory((prevHistory) => prevHistory.slice(0, -1));
     setNotification("✓ Última alteração desfeita com sucesso!");
   };
@@ -423,8 +383,9 @@ export default function App() {
   const handleRedo = () => {
     if (redoStack.length === 0) return;
     const nextState = redoStack[redoStack.length - 1];
-    setHistory((prevHistory) => [...prevHistory.slice(-11), sanitizeSnapshot(scenes)]);
-    setScenes(nextState);
+    setHistory((prevHistory) => [...prevHistory.slice(-11), sanitizeSnapshot(scenes, connectionGroups)]);
+    setScenes(nextState.scenes);
+    setConnectionGroups(nextState.connectionGroups);
     setRedoStack((prevRedo) => prevRedo.slice(0, -1));
     setNotification("✓ Última alteração refeita com sucesso!");
   };
@@ -714,10 +675,7 @@ export default function App() {
       return null;
     }
   });
-  const [availableModels, setAvailableModels] = useState<{
-    gemini: { text: string[]; image: string[]; audio: string[] };
-    openai: { text: string[]; image: string[]; audio: string[] };
-  }>({
+  const { availableModels, catalog: modelCatalog, status: modelSearchStatus, messages: modelSearchMessages, fetchAvailableModels, getModelPriceInfo } = useModelCatalog({ gemini: customApiKey, openai: openAiKey }, {
     gemini: {
       text: ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-pro", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro"],
       image: ["imagen-3.0-generate-002", "imagen-3.0-fast-001"],
@@ -729,90 +687,8 @@ export default function App() {
       audio: ["whisper-1"]
     }
   });
-
-  const [geminiSearchStatus, setGeminiSearchStatus] = useState<"idle" | "searching" | "success" | "error">("idle");
-  const [openaiSearchStatus, setOpenaiSearchStatus] = useState<"idle" | "searching" | "success" | "error">("idle");
-
-  const fetchAvailableModels = async (provider: "gemini" | "openai" | "all" = "all") => {
-    const isGemini = provider === "gemini" || provider === "all";
-    const isOpenai = provider === "openai" || provider === "all";
-
-    if (isGemini) setGeminiSearchStatus("searching");
-    if (isOpenai) setOpenaiSearchStatus("searching");
-
-    try {
-      const queryParams = new URLSearchParams();
-      if (customApiKey) queryParams.append("customApiKey", customApiKey);
-      if (openAiKey) queryParams.append("openAiKey", openAiKey);
-      const res = await fetch(`/api/storyboard/available-models?${queryParams.toString()}`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data && (data.gemini || data.openai)) {
-          const rawOpenAiText = data.openai?.text || [];
-          const rawOpenAiImage = data.openai?.image || [];
-          const rawOpenAiAudio = data.openai?.audio || [];
-          
-          const allOpenAi = Array.from(new Set([...rawOpenAiText, ...rawOpenAiImage, ...rawOpenAiAudio]));
-
-          const cleanOpenAiText = allOpenAi.filter(m => !m.includes("image") && !m.startsWith("dall-e") && !m.includes("whisper") && !m.includes("transcribe"));
-          const cleanOpenAiImage = allOpenAi.filter(m => m.includes("image") || m.startsWith("dall-e"));
-          const cleanOpenAiAudio = allOpenAi.filter(m => m.includes("whisper") || m.includes("transcribe"));
-
-          const finalGeminiText = sortByPrice(data.gemini?.text || []);
-          const finalGeminiImage = sortByPrice(data.gemini?.image || []);
-          const finalGeminiAudio = sortByPrice(data.gemini?.audio || []);
-          
-          const finalOpenAiText = sortByPrice(cleanOpenAiText.length > 0 ? cleanOpenAiText : ["gpt-4o-mini", "gpt-4o", "gpt-4.5-preview", "o1-mini", "o3-mini"]);
-          const finalOpenAiImage = sortByPrice(cleanOpenAiImage.length > 0 ? cleanOpenAiImage : ["gpt-image-2", "gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini", "dall-e-3", "dall-e-2"]);
-          const finalOpenAiAudio = sortByPrice(cleanOpenAiAudio.length > 0 ? cleanOpenAiAudio : ["whisper-1"]);
-
-          setAvailableModels({
-            gemini: {
-              text: finalGeminiText,
-              image: finalGeminiImage,
-              audio: finalGeminiAudio
-            },
-            openai: {
-              text: finalOpenAiText,
-              image: finalOpenAiImage,
-              audio: finalOpenAiAudio
-            }
-          });
-          if (isGemini) {
-            setGeminiSearchStatus("success");
-            setTimeout(() => setGeminiSearchStatus("idle"), 3000);
-          }
-          if (isOpenai) {
-            setOpenaiSearchStatus("success");
-            setTimeout(() => setOpenaiSearchStatus("idle"), 3000);
-          }
-        }
-      } else {
-        if (isGemini) {
-          setGeminiSearchStatus("error");
-          setTimeout(() => setGeminiSearchStatus("idle"), 3000);
-        }
-        if (isOpenai) {
-          setOpenaiSearchStatus("error");
-          setTimeout(() => setOpenaiSearchStatus("idle"), 3000);
-        }
-      }
-    } catch (err: any) {
-      console.warn("Failed to fetch available models:", err);
-      if (isGemini) {
-        setGeminiSearchStatus("error");
-        setTimeout(() => setGeminiSearchStatus("idle"), 3000);
-      }
-      if (isOpenai) {
-        setOpenaiSearchStatus("error");
-        setTimeout(() => setOpenaiSearchStatus("idle"), 3000);
-      }
-    }
-  };
-
-  useEffect(() => {
-    fetchAvailableModels("all");
-  }, [customApiKey, openAiKey]);
+  const geminiSearchStatus = modelSearchStatus.gemini;
+  const openaiSearchStatus = modelSearchStatus.openai;
 
   // Ollama local models integration
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
@@ -891,9 +767,8 @@ export default function App() {
           if (result.data.scriptReferenceImage !== undefined) {
             setScriptReferenceImage(result.data.scriptReferenceImage || undefined);
           }
-          if (result.data.connectionGroups) {
-            setConnectionGroups(result.data.connectionGroups);
-          }
+          setConnectionGroups(resolveProjectConnectionGroups(result.data.connectionGroups, result.data.scenes));
+          setIsConnectionMode(false);
           if (result.data.selectedStyle) {
             setSelectedStyle(result.data.selectedStyle);
           }
@@ -925,26 +800,8 @@ export default function App() {
     }
   }, [activeView, lastAutosaveTime]);
 
-  const [connectionGroups, setConnectionGroups] = useState<ConnectionGroup[]>(() => {
-    try {
-      const saved = localStorage.getItem("ethos_connection_groups");
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    // Default initial groups if empty, with beautiful colors
-    return [
-      { id: "group-1", name: "Grupo Alfa", color: "#D4AF37", description: "Consistência de personagens e estilo" },
-      { id: "group-2", name: "Grupo Beta", color: "#3B82F6", description: "Continuidade de cenários secundários" },
-      { id: "group-3", name: "Grupo Gama", color: "#10B981", description: "Esquema cromático complementar" },
-    ];
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("ethos_connection_groups", JSON.stringify(connectionGroups));
-    } catch (e) {
-      console.warn("Failed to persist connection groups", e);
-    }
-  }, [connectionGroups]);
+  // Project-scoped connection groups (restores 3 defaults for new/legacy projects; never persisted globally across projects)
+  const [connectionGroups, setConnectionGroups] = useState<ConnectionGroup[]>(() => createDefaultConnectionGroups());
 
   const [audioNarrationUrl, setAudioNarrationUrl] = useState<string | undefined>();
   const [originalAudioPath, setOriginalAudioPath] = useState<string | undefined>(() => {
@@ -957,8 +814,10 @@ export default function App() {
 
 
   const [isConnectionMode, setIsConnectionMode] = useState(false);
-  const [selectedSceneIdsForConnection, setSelectedSceneIdsForConnection] = useState<string[]>([]);
-  const [selectedConnectionGroupId, setSelectedConnectionGroupId] = useState("group-1");
+  const [connectionInitialGroupId, setConnectionInitialGroupId] = useState<string | undefined>(undefined);
+  const connectionBaselineRef = useRef<ConnectionDraftSnapshot | null>(null);
+  const connectionSessionHistoryPushedRef = useRef<boolean>(false);
+  const preConnectionScrollYRef = useRef<number>(0);
   const [showEmptyScenesSubMenu, setShowEmptyScenesSubMenu] = useState(false);
   const [batchSelectedPromptModel, setBatchSelectedPromptModel] = useState<string>(() => {
     return localStorage.getItem("ethos_batch_prompt_model") || "gemini-3.5-flash";
@@ -1084,15 +943,10 @@ export default function App() {
     });
   };
 
-  const toggleEnabledImageModel = (modelKey: string) => {
+  const toggleEnabledImageModel = (modelKey: string, canonicalId?: string) => {
     setEnabledImageModels((prev) => {
-      let updated: string[];
-      if (prev.includes(modelKey)) {
-        if (prev.length <= 1) return prev;
-        updated = prev.filter((m) => m !== modelKey);
-      } else {
-        updated = [...prev, modelKey];
-      }
+      const updated = toggleImageModelSelection(prev, modelKey, canonicalId);
+      if (updated === prev) return prev;
       setLocalStorageItemSafely("ethos_enabled_image_models", JSON.stringify(updated));
       fetch("/api/storyboard/config", {
         method: "POST",
@@ -1103,52 +957,69 @@ export default function App() {
     });
   };
 
-  const handleConfirmConnection = () => {
-    if (selectedSceneIdsForConnection.length < 2) return;
-    pushToHistory();
-    setScenes((prev) =>
-      prev.map((s) => {
-        if (selectedSceneIdsForConnection.includes(s.id)) {
-          return {
-            ...s,
-            connectionGroupId: selectedConnectionGroupId,
-          };
-        }
-        return s;
-      })
-    );
-    const activeGroup = connectionGroups.find((g) => g.id === selectedConnectionGroupId);
-    setNotification(
-      `✓ ${selectedSceneIdsForConnection.length} cenas conectadas com sucesso ao "${activeGroup?.name || "Grupo"}"!`
-    );
-    setIsConnectionMode(false);
-    setSelectedSceneIdsForConnection([]);
+  const enterConnectionMode = (initialGroupId?: string, targetSceneId?: string) => {
+    preConnectionScrollYRef.current = mainScrollRef.current?.scrollTop ?? window.scrollY;
+    if (targetSceneId) setFocusedSceneId(targetSceneId);
+    const activeGroups = Array.isArray(connectionGroups) ? connectionGroups : createDefaultConnectionGroups();
+    connectionBaselineRef.current = captureConnectionSnapshot(activeGroups, scenes);
+    connectionSessionHistoryPushedRef.current = false;
+    setConnectionInitialGroupId(initialGroupId || activeGroups[0]?.id);
+    setIsConnectionMode(true);
+    requestAnimationFrame(() => {
+      if (mainScrollRef.current) mainScrollRef.current.scrollTop = 0;
+      window.scrollTo({ top: 0 });
+    });
   };
 
-  const handleRemoveConnection = () => {
-    if (selectedSceneIdsForConnection.length === 0) return;
-    pushToHistory();
-    setScenes((prev) =>
-      prev.map((s) => {
-        if (selectedSceneIdsForConnection.includes(s.id)) {
-          return {
-            ...s,
-            connectionGroupId: undefined,
-          };
-        }
-        return s;
-      })
-    );
-    setNotification(`✓ Conexão removida das cenas selecionadas.`);
-    setIsConnectionMode(false);
-    setSelectedSceneIdsForConnection([]);
+  const restoreScrollAfterConnectionExit = () => {
+    const savedTop = preConnectionScrollYRef.current;
+    requestAnimationFrame(() => {
+      if (mainScrollRef.current) mainScrollRef.current.scrollTop = savedTop;
+      window.scrollTo({ top: savedTop });
+    });
   };
 
-  const handleToggleSceneSelection = (sceneId: string) => {
-    setSelectedSceneIdsForConnection((prev) =>
-      prev.includes(sceneId) ? prev.filter((id) => id !== sceneId) : [...prev, sceneId]
+  // Every selection, deselection, or group edit in Grid Mode applies immediately to live state
+  // so autosave persists right away without needing to click "Concluir".
+  // One pre-session Undo snapshot is pushed on the first change so the 12-slot global history stays clean.
+  const handleChangeConnections = (nextGroups: ConnectionGroup[], nextScenes: StoryboardScene[]) => {
+    const baseline = connectionBaselineRef.current;
+    if (
+      !connectionSessionHistoryPushedRef.current &&
+      (!baseline || hasConnectionDraftChanges(baseline, nextGroups, nextScenes))
+    ) {
+      pushToHistory();
+      connectionSessionHistoryPushedRef.current = true;
+    }
+    const nextGroupMap = Object.fromEntries(nextScenes.map(s => [s.id, getSceneGroupIds(s, nextGroups)]));
+    const clonedGroups = nextGroups.map(g => ({ ...g }));
+    setConnectionGroups(clonedGroups);
+    setScenes(prev =>
+      prev.map(s => withSceneGroupIds(s, nextGroupMap[s.id] ?? getSceneGroupIds(s, clonedGroups)))
     );
   };
+
+  // "Concluir" (and Esc / top toggle) only exits Grid Mode back to the full-size cards; changes are already saved.
+  const handleCloseConnectionMode = () => {
+    connectionBaselineRef.current = null;
+    connectionSessionHistoryPushedRef.current = false;
+    setIsConnectionMode(false);
+    restoreScrollAfterConnectionExit();
+  };
+
+  const handleRevertConnectionSession = () => {
+    const baseline = connectionBaselineRef.current;
+    if (!baseline) return;
+    setConnectionGroups(baseline.groups.map(g => ({ ...g })));
+    setScenes(prev => restoreConnectionSnapshot(baseline, prev).scenes);
+    connectionSessionHistoryPushedRef.current = false;
+    setNotification("Alterações de conexão desta sessão revertidas.");
+  };
+
+  const hasConnectionSessionChanges = useMemo(() => {
+    if (!isConnectionMode || !connectionBaselineRef.current) return false;
+    return hasConnectionDraftChanges(connectionBaselineRef.current, connectionGroups, scenes);
+  }, [isConnectionMode, connectionGroups, scenes]);
   
   const [projectName, setProjectName] = useState<string>(() => {
     try {
@@ -1810,7 +1681,8 @@ const deriveFolderFromDate = (dateStr: string): string => {
     }
     setSessionImageArchive(data.sessionImageArchive || []);
     setScriptReferenceImage(data.scriptReferenceImage || undefined);
-    setConnectionGroups(data.connectionGroups || []);
+    setConnectionGroups(resolveProjectConnectionGroups(data.connectionGroups, data.scenes));
+    setIsConnectionMode(false);
     setDiaryDate(data.diaryDate || "");
     setHistory([]); setRedoStack([]);
     if (Array.isArray(data.scenes)) {
@@ -1827,7 +1699,6 @@ const deriveFolderFromDate = (dateStr: string): string => {
     if (data.projectName && !result.location?.name) setProjectName(data.projectName);
     if (data.scriptText !== undefined) setScriptText(data.scriptText);
     if (data.scriptReferenceImage !== undefined) setScriptReferenceImage(data.scriptReferenceImage || undefined);
-    if (data.connectionGroups) setConnectionGroups(data.connectionGroups);
     if (data.selectedStyle) setSelectedStyle(data.selectedStyle);
     if (data.consecutiveNumbering !== undefined) setConsecutiveNumbering(data.consecutiveNumbering);
     if (Array.isArray(data.enabledPromptModels) && data.enabledPromptModels.length > 0) {
@@ -2239,13 +2110,14 @@ const deriveFolderFromDate = (dateStr: string): string => {
             // This ensures browser caching does not corrupt correct physical server assets.
             if (!loadedData) {
               // Se não há dados no servidor, restaura local diretamente
+              const localSavedGroupsRaw = localStorage.getItem("ethos_storyboard_connection_groups");
               finalData = {
                 scenes: parsedLocalScenes,
                 stylePreference: localStorage.getItem("ethos_storyboard_style") || "auto",
                 projectName: localStorage.getItem("ethos_storyboard_project_name") || "Meu Storyboard",
                 scriptText: localStorage.getItem("ethos_storyboard_script_text") || "",
                 selectedStyle: localStorage.getItem("ethos_storyboard_selected_style") || "auto",
-                connectionGroups: JSON.parse(localStorage.getItem("ethos_storyboard_connection_groups") || "[]"),
+                connectionGroups: localSavedGroupsRaw ? JSON.parse(localSavedGroupsRaw) : undefined,
                 consecutiveNumbering: localStorage.getItem("ethos_storyboard_consecutive_numbering") !== "false",
                 diaryDate: localStorage.getItem("ethos_storyboard_diary_date") || "",
                 saveVersion: localStorage.getItem("ethos_storyboard_save_version") ? Number(localStorage.getItem("ethos_storyboard_save_version")) : 1,
@@ -2289,7 +2161,8 @@ const deriveFolderFromDate = (dateStr: string): string => {
             if (finalData.projectName) setProjectName(finalData.projectName);
             if (finalData.scriptText) setScriptText(finalData.scriptText);
             if (finalData.scriptReferenceImage !== undefined) setScriptReferenceImage(finalData.scriptReferenceImage || undefined);
-            if (finalData.connectionGroups) setConnectionGroups(finalData.connectionGroups);
+            setConnectionGroups(resolveProjectConnectionGroups(finalData.connectionGroups, finalData.scenes));
+            setIsConnectionMode(false);
             if (finalData.selectedStyle) setSelectedStyle(finalData.selectedStyle);
             if (finalData.consecutiveNumbering !== undefined) setConsecutiveNumbering(finalData.consecutiveNumbering);
             if (Array.isArray(finalData.enabledPromptModels) && finalData.enabledPromptModels.length > 0) {
@@ -2525,6 +2398,8 @@ const deriveFolderFromDate = (dateStr: string): string => {
   const handleClearSession = async () => {
     try { requireIdle(); await persistence.startNew(); } catch (err: any) { setError(err.message); return; }
     setAudioNarrationUrl(undefined); setHistory([]); setRedoStack([]);
+    setConnectionGroups(createDefaultConnectionGroups());
+    setIsConnectionMode(false);
     setScenes([]);
     setSessionImageArchive([]);
     setStylePreference("auto");
@@ -2845,7 +2720,8 @@ Output MUST be valid JSON only, matching this schema exactly:
     id: string,
     fieldsOrFactory: Partial<StoryboardScene> | ((scene: StoryboardScene) => Partial<StoryboardScene>),
     isEventAutosaveTrigger = false,
-    versionMetadata?: { prompt?: string; assetRefsUsed?: SceneAssetRef[]; baseImageUrl?: string }
+    versionMetadata?: { prompt?: string; assetRefsUsed?: SceneAssetRef[]; baseImageUrl?: string },
+    options?: { skipHistory?: boolean }
   ) => {
     const scene = scenes.find(s => s.id === id);
     if (!scene) return;
@@ -2876,7 +2752,7 @@ Output MUST be valid JSON only, matching this schema exactly:
       (hasOwn("generatedImageUrl") && (fields.generatedImageUrl ?? "") !== (scene.generatedImageUrl ?? "")) ||
       (hasOwn("generationGuidelines") && (fields.generationGuidelines ?? "") !== (scene.generationGuidelines ?? "")) ||
       (hasOwn("globalGenerationGuidelines") && (fields.globalGenerationGuidelines ?? "") !== (scene.globalGenerationGuidelines ?? ""));
-    if (isUserEdit) {
+    if (isUserEdit && !options?.skipHistory) {
       pushToHistory();
     }
 
@@ -3181,6 +3057,17 @@ Output MUST be valid JSON only, matching this schema exactly:
         }
       }
 
+      const inheritedStudioAssets = resolveGroupInheritedAssetRefs({
+        scene: sceneSnapshot,
+        allScenes: scenes,
+        groups: connectionGroups,
+        libraryEntries: library.state?.entries || [],
+        strict: true,
+      });
+      const effectiveStudioAssetRefs = inheritedStudioAssets.effectiveAssetRefs;
+      const historyStudioAssetRefs = sanitizeAssetRefsForHistory(effectiveStudioAssetRefs, sceneSnapshot?.assetRefs || []);
+      const studioSupersededMentions = Object.fromEntries(inheritedStudioAssets.supersededGroupMentions);
+
       // Optional Prompt AI refinement when a prompt LLM model (not "direct") is selected AND there is a general chat message
       let effectivePrompt = payload.prompt;
       let refinedDescription: string | undefined = undefined;
@@ -3196,17 +3083,18 @@ Output MUST be valid JSON only, matching this schema exactly:
             hasOpenAiKey: Boolean(openAiKey),
           });
           const isUsingOpenAi = chatRouting.provider === "openai";
-          const connectedScenes = sceneSnapshot?.connectionGroupId
-            ? scenes
-                .filter((s) => s.connectionGroupId === sceneSnapshot.connectionGroupId && s.id !== sceneId)
-                .map((s) => ({
-                  sceneNumber: s.sceneNumber,
-                  text: s.text,
-                  description: s.description,
-                  prompt: s.prompt,
-                  visualInstructionImage: s.visualInstructionImage,
-                }))
-            : [];
+          const connectedLinks = getConnectedScenesForScene(sceneSnapshot, scenes, connectionGroups);
+          const connectedScenes = connectedLinks.map((link) => ({
+            sceneNumber: link.scene.sceneNumber,
+            text: link.scene.text,
+            description: link.scene.description,
+            prompt: link.scene.prompt,
+            visualInstructionImage: link.scene.visualInstructionImage,
+            sharedGroups: link.sharedGroups.map(g => ({ id: g.id, name: g.name, instruction: g.instruction, description: g.description })),
+          }));
+          const connectedGroups = getSharedGroupsForScene(sceneSnapshot, scenes, connectionGroups).map(g => ({
+            id: g.id, name: g.name, instruction: g.instruction, description: g.description,
+          }));
 
           const chatRes = await fetch("/api/storyboard/chat-edit", {
             method: "POST",
@@ -3224,7 +3112,7 @@ Output MUST be valid JSON only, matching this schema exactly:
             },
             body: JSON.stringify({
               sceneText: sceneSnapshot?.text || "",
-              assetRefs: await requestAssetRefs(sceneSnapshot?.assetRefs, false),
+              assetRefs: await requestAssetRefs(effectiveStudioAssetRefs, false),
               chatHistory: (sceneSnapshot?.chatHistory || []).slice(-6),
               userMessage: payload.generalPrompt.trim(),
               currentDescription: sceneSnapshot?.description || "",
@@ -3234,6 +3122,9 @@ Output MUST be valid JSON only, matching this schema exactly:
               currentImageUrl: requestBaseImageUrl,
               customApiKey,
               connectedScenes,
+              connectedGroups,
+              supersededGroupMentions: studioSupersededMentions,
+              generationGuidelines: sceneSnapshot?.generationGuidelines || "",
               model: isUsingOpenAi ? `openai:${chatRouting.model}` : chatRouting.model,
             }),
           });
@@ -3286,7 +3177,7 @@ Output MUST be valid JSON only, matching this schema exactly:
         },
         body: JSON.stringify({
           prompt: effectivePrompt,
-          assetRefs: await requestAssetRefs(sceneSnapshot?.assetRefs, sceneSnapshot?.assetReferenceMode !== "text"),
+          assetRefs: await requestAssetRefs(effectiveStudioAssetRefs, sceneSnapshot?.assetReferenceMode !== "text", library.state?.entries, referenceManifest.length),
           model: payload.model || "nano_banana",
           referenceImages: referenceManifest.map((item) => ({
             url: item.url,
@@ -3342,8 +3233,8 @@ Output MUST be valid JSON only, matching this schema exactly:
             url: finalCandidateUrl,
             model: payload.model,
             engineName: data.metadata?.engineName || payload.model,
-            promptUsed: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, sceneSnapshot?.assetRefs),
-            assetRefsUsed: structuredClone(sceneSnapshot?.assetRefs || []),
+            promptUsed: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, effectiveStudioAssetRefs),
+            assetRefsUsed: structuredClone(historyStudioAssetRefs),
             descriptionUsed: refinedDescription,
             reasoning: directorReasoning,
             timestamp,
@@ -3439,7 +3330,7 @@ Output MUST be valid JSON only, matching this schema exactly:
               ? current.isPromptModified : false,
             visualMarkerDraft: { ...changeStudioBackground(approved, finalCandidateUrl), unappliedAttempts: approved?.unappliedAttempts || [] },
           };
-        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, sceneSnapshot.assetRefs), assetRefsUsed: sceneSnapshot.assetRefs, baseImageUrl: payload.baseImageUrl });
+        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectivePrompt, effectiveStudioAssetRefs), assetRefsUsed: historyStudioAssetRefs, baseImageUrl: payload.baseImageUrl });
       } else {
         setScenes(prev => {
           const nextScenes = prev.map(s => s.id === sceneId ? { ...s, ...resultFields(s) } : s);
@@ -3612,10 +3503,33 @@ Output MUST be valid JSON only, matching this schema exactly:
           }
         }
         if (activeAssetRefs !== nextToGenerate.assetRefs || activeAssetGuidelines !== (nextToGenerate.generationGuidelines || "")) handleUpdateScene(nextToGenerate.id, { assetRefs: activeAssetRefs, generationGuidelines: activeAssetGuidelines.trim() });
-        const effectiveGuidelines = appendAssetContinuity(mergeSceneAndGlobalGuidelines(
+        const inheritedPromptAssets = resolveGroupInheritedAssetRefs({
+          scene: { ...nextToGenerate, assetRefs: activeAssetRefs },
+          allScenes: scenes,
+          groups: connectionGroups,
+          libraryEntries: library.state?.entries || [],
+          strict: true,
+        });
+        const effectivePromptAssetRefs = inheritedPromptAssets.effectiveAssetRefs;
+        const supersededGroupMentions = Object.fromEntries(inheritedPromptAssets.supersededGroupMentions);
+        const mergedGuidelines = mergeSceneAndGlobalGuidelines(
           activeAssetGuidelines,
           effectiveGlobalGuidelines
-        ), activeAssetRefs);
+        );
+
+        const regenLinks = getConnectedScenesForScene(nextToGenerate, scenes, connectionGroups);
+        const otherConnectedScenes = regenLinks.map((link) => ({
+          sceneNumber: link.scene.sceneNumber || String(scenes.indexOf(link.scene) + 1).padStart(2, "0"),
+          text: link.scene.text,
+          description: link.scene.description,
+          prompt: link.scene.prompt,
+          generatedImageUrl: link.scene.generatedImageUrl,
+          visualInstructionImage: link.scene.visualInstructionImage,
+          sharedGroups: link.sharedGroups.map(g => ({ id: g.id, name: g.name, instruction: g.instruction, description: g.description })),
+        }));
+        const otherConnectedGroups = getSharedGroupsForScene(nextToGenerate, scenes, connectionGroups).map(g => ({
+          id: g.id, name: g.name, instruction: g.instruction, description: g.description,
+        }));
 
         const isOllama = promptRouting.provider === "ollama";
 
@@ -3636,12 +3550,19 @@ Output MUST be valid JSON only, with no other text, markdown formatting or expla
   "prompt": "detailed image prompt in English ending with 16:9 aspect ratio"
 }`;
 
-          const userPromptText = `Narration Segment: "${nextToGenerate.text}"
+          const ollamaConnectedContext = buildGroupContinuityContext({
+            connectedScenes: otherConnectedScenes,
+            connectedGroups: otherConnectedGroups,
+            individualGuidelines: activeAssetGuidelines,
+            assetRefs: effectivePromptAssetRefs,
+            supersededMentions: inheritedPromptAssets.supersededGroupMentions,
+          });
+          const userPromptText = appendAssetContinuity(`Narration Segment: "${nextToGenerate.text}"
 Style preference/Vibe: ${matchedStyle ? matchedStyle.name : (resolvedStyleId || "auto")}
 ${stylePrompt ? `Style Guidelines:\n${stylePrompt}` : ""}
-Guidelines/Critiques: ${effectiveGuidelines}
+Guidelines/Critiques: ${mergedGuidelines}
 Current Description: "${nextToGenerate.description || ""}"
-Current Prompt: "${nextToGenerate.prompt || ""}"`;
+Current Prompt: "${nextToGenerate.prompt || ""}"${ollamaConnectedContext}`, effectivePromptAssetRefs);
 
           const ollamaResponse = await fetch(`${activeOllamaUrl}/api/generate`, {
             method: "POST",
@@ -3684,19 +3605,6 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             prompt: parsed.prompt || parsed.image_prompt || parsed.english_prompt || "Scenic cinematography 16:9 aspect ratio"
           };
         } else {
-          const otherConnectedScenes = nextToGenerate.connectionGroupId
-            ? scenes
-                .filter((s) => s.connectionGroupId === nextToGenerate.connectionGroupId && s.id !== nextToGenerate.id)
-                .map((s) => ({
-                  sceneNumber: s.sceneNumber || String(scenes.indexOf(s) + 1).padStart(2, "0"),
-                  text: s.text,
-                  description: s.description,
-                  prompt: s.prompt,
-                  generatedImageUrl: s.generatedImageUrl,
-                  visualInstructionImage: s.visualInstructionImage,
-                }))
-            : [];
-
           const response = await fetch("/api/storyboard/regenerate-scene", {
             method: "POST",
             signal: promptOp.signal,
@@ -3714,13 +3622,15 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               stylePreference,
               currentDescription: nextToGenerate.description,
               currentPrompt: nextToGenerate.prompt,
-              generationGuidelines: effectiveGuidelines,
-              assetRefs: await requestAssetRefs(activeAssetRefs, false),
+              generationGuidelines: mergedGuidelines,
+              assetRefs: await requestAssetRefs(effectivePromptAssetRefs, false),
               sceneStylePreference: nextToGenerate.sceneStylePreference || "auto",
               promptAiModel: promptRouting.provider === "openai" ? `openai:${promptRouting.model}` : promptRouting.model,
               promptTargetTool: nextToGenerate.promptTargetTool || "Nano Banana",
               customApiKey,
               connectedScenes: otherConnectedScenes,
+              connectedGroups: otherConnectedGroups,
+              supersededGroupMentions,
               stylePrompt
             }),
           });
@@ -3776,7 +3686,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     };
 
     runGeneratePrompt();
-  }, [scenes, customApiKey, stylePreference, artisticStyles, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId, autoApplyAssetSuggestions, library.state]);
+  }, [scenes, connectionGroups, customApiKey, stylePreference, artisticStyles, openAiKey, openAiModel, useOpenAiForPrompts, activePromptId, autoApplyAssetSuggestions, library.state]);
 
   // Cancel a pending (queued) prompt generation; if already generating at the AI provider, let it finish so work isn't wasted (suppressing follow-up image chaining)
   const handleCancelPromptQueue = (sceneId: string) => {
@@ -3833,8 +3743,17 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
         let effectiveImagePrompt = nextToRender.prompt;
         const prepared = await prepareSceneAssets(nextToRender.generationGuidelines || "", nextToRender.assetRefs, library.state?.entries);
         if (!renderOpControllerRef.current.isCurrent(renderOp.token)) return;
-        const renderAssetRefs = prepared.assetRefs;
-        if (renderAssetRefs !== nextToRender.assetRefs || prepared.generationGuidelines !== (nextToRender.generationGuidelines || "")) handleUpdateScene(nextToRender.id, prepared);
+        const cardRenderAssetRefs = prepared.assetRefs;
+        if (cardRenderAssetRefs !== nextToRender.assetRefs || prepared.generationGuidelines !== (nextToRender.generationGuidelines || "")) handleUpdateScene(nextToRender.id, prepared);
+        const inheritedRenderAssets = resolveGroupInheritedAssetRefs({
+          scene: { ...nextToRender, assetRefs: cardRenderAssetRefs },
+          allScenes: scenes,
+          groups: connectionGroups,
+          libraryEntries: library.state?.entries || [],
+          strict: true,
+        });
+        const renderAssetRefs = inheritedRenderAssets.effectiveAssetRefs;
+        const historyRenderAssetRefs = sanitizeAssetRefsForHistory(renderAssetRefs, cardRenderAssetRefs);
         if (nextToRender.applyDirectivesOnRender) {
           const activeStyle =
             nextToRender.sceneStylePreference && nextToRender.sceneStylePreference !== "auto"
@@ -3873,7 +3792,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           },
           body: JSON.stringify({
             prompt: effectiveImagePrompt,
-            assetRefs: await requestAssetRefs(renderAssetRefs, nextToRender.assetReferenceMode !== "text"),
+            assetRefs: await requestAssetRefs(renderAssetRefs, nextToRender.assetReferenceMode !== "text", library.state?.entries, nextToRender.visualInstructionImage ? 1 : 0),
             model: nextToRender.selectedModel || "nano_banana",
             visualInstructionImage: nextToRender.visualInstructionImage,
             customApiKey
@@ -3944,7 +3863,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           batchStyleOverrideApplied: undefined,
           pendingBatchGuidelines: undefined,
           isPromptModified: false
-        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectiveImagePrompt, renderAssetRefs), assetRefsUsed: renderAssetRefs });
+        }, true, { prompt: data.metadata?.promptUsed || appendAssetContinuity(effectiveImagePrompt, renderAssetRefs), assetRefsUsed: historyRenderAssetRefs });
       } catch (err: any) {
         if (!renderOpControllerRef.current.isCurrent(renderOp.token) || err?.name === "AbortError") {
           return;
@@ -3965,7 +3884,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
     };
 
     runRender();
-  }, [scenes, customApiKey, openAiKey, openAiDalleModel, projectFolder, stylePreference, artisticStyles, activeRenderId, library.state]);
+  }, [scenes, connectionGroups, customApiKey, openAiKey, openAiDalleModel, projectFolder, stylePreference, artisticStyles, activeRenderId, library.state]);
 
   // Self-healing effect for orphaned queue states ("generating" or "rendering" but no active process lock)
   useEffect(() => {
@@ -4349,12 +4268,14 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       splitWIdx = startWIdx + part1WordCount - 1;
     }
     
+    const inheritedConnections = cloneConnectionGroupIds(originalScene, connectionGroups);
     const newScene1: StoryboardScene = {
       id: `scene-split-${Date.now()}-1`,
       text: part1,
       description: effectiveDraft.description ? `(Parte 1) ${effectiveDraft.description}` : "Diretrizes visuais para a primeira parte do split.",
       prompt: effectiveDraft.prompt || "",
       sceneNumber: scene1Num,
+      ...inheritedConnections,
       generationGuidelines: originalScene.generationGuidelines || "",
       assetRefs: structuredClone(originalScene.assetRefs || []),
       assetReferenceMode: originalScene.assetReferenceMode,
@@ -4387,6 +4308,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       description: effectiveDraft.description ? `(Parte 2) ${effectiveDraft.description}` : "Diretrizes visuais para a segunda parte do split.",
       prompt: effectiveDraft.prompt || "Aguardando novo prompt de imagem para a cena dividida...",
       sceneNumber: scene2Num,
+      ...cloneConnectionGroupIds(originalScene, connectionGroups),
       generationGuidelines: originalScene.generationGuidelines || "",
       assetRefs: structuredClone(originalScene.assetRefs || []),
       assetReferenceMode: originalScene.assetReferenceMode,
@@ -4480,6 +4402,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
       description: mergedDescription,
       prompt: mergedPrompt,
       sceneNumber: num1,
+      ...mergeConnectionGroupIds(current, next, connectionGroups),
       ...mergeAssetBindings(current, next),
       assetReferenceMode: current.assetReferenceMode || next.assetReferenceMode,
       globalGenerationGuidelines: current.globalGenerationGuidelines || next.globalGenerationGuidelines,
@@ -6457,18 +6380,21 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
             <button
               type="button"
               onClick={() => {
-                setIsConnectionMode(!isConnectionMode);
-                setSelectedSceneIdsForConnection([]);
+                if (isConnectionMode) {
+                  handleCloseConnectionMode();
+                } else {
+                  enterConnectionMode();
+                }
               }}
               className={`px-3 py-1.5 border text-[10px] uppercase tracking-wider font-bold transition-all flex items-center gap-1.5 rounded cursor-pointer ${
                 isConnectionMode
                   ? "bg-[#D4AF37] text-black border-[#D4AF37] hover:bg-white"
                   : "border-[#D4AF37]/60 text-[#D4AF37] hover:bg-[#D4AF37]/10"
               }`}
-              title="Conectar cenas para compartilharem consistência estética"
+              title="Abrir Modo Grade para conectar cenas em grupos de continuidade"
             >
               <LinkIcon size={11} />
-              <span>Conectar Cenas</span>
+              <span>{isConnectionMode ? "Modo Grade Ativo" : "Conectar Cenas"}</span>
             </button>
 
             {/* Fila de Geração Button */}
@@ -7001,104 +6927,6 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
           </div>
         </div>
       )}
-
-      {/* Aesthetic Connection Control Center inside sticky bar */}
-      {isConnectionMode && (
-        <div className="bg-[#121212] px-6 sm:px-10 py-4.5 space-y-4 shadow-2xl animate-slideDown shrink-0 text-left border-t border-zinc-900">
-          <div className="max-w-[1600px] mx-auto space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-800 pb-2.5">
-              <div className="flex items-center gap-2">
-                <LinkIcon size={15} className="text-[#D4AF37] animate-pulse" />
-                <span className="text-xs font-mono font-bold uppercase tracking-widest text-[#E0D8D0]">
-                  Painel de Conectar Cenas & Sequencial de Personagem
-                </span>
-              </div>
-              <span className="text-[10px] font-mono text-stone-500">
-                Selecione 2 ou mais cenas clicando nos círculos de seleção à esquerda de cada cena
-              </span>
-            </div>
-
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              {/* Select Connection Group option */}
-              <div className="flex items-center gap-3 flex-wrap">
-                <span className="text-[10px] uppercase font-mono tracking-wider text-stone-400">Grupo Cromático:</span>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {connectionGroups.map((group) => {
-                    const isGroupSelected = selectedConnectionGroupId === group.id;
-                    return (
-                      <button
-                        key={group.id}
-                        type="button"
-                        onClick={() => setSelectedConnectionGroupId(group.id)}
-                        className="px-3 py-1 rounded text-[10px] uppercase font-mono font-bold transition-all flex items-center gap-2 border cursor-pointer"
-                        style={{
-                          backgroundColor: isGroupSelected ? `${group.color}20` : "#161616",
-                          color: isGroupSelected ? "#fff" : "#a8a29e",
-                          borderColor: isGroupSelected ? group.color : "#2d2d2d",
-                        }}
-                      >
-                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: group.color }}></span>
-                        <span>{group.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Actions buttons */}
-              <div className="flex items-center gap-2">
-                {/* Confirm Link */}
-                <button
-                  type="button"
-                  disabled={selectedSceneIdsForConnection.length < 2}
-                  onClick={handleConfirmConnection}
-                  className={`px-3 py-1.5 rounded text-[10px] uppercase font-mono font-bold transition-all flex items-center gap-1.5 border ${
-                    selectedSceneIdsForConnection.length >= 2
-                      ? "bg-[#D4AF37] text-black border-[#D4AF37] hover:bg-white cursor-pointer shadow-[0_0_15px_rgba(212,175,55,0.15)]"
-                      : "bg-zinc-800/20 text-zinc-650 border-zinc-850 cursor-not-allowed"
-                  }`}
-                  title="Ligar e sincronizar as cenas selecionadas para compartilharem diretrizes estéticas"
-                >
-                  <Check size={12} />
-                  <span>Conectar Cenas ({selectedSceneIdsForConnection.length})</span>
-                </button>
-
-                {/* Clear selection / Remove connection */}
-                <button
-                  type="button"
-                  disabled={selectedSceneIdsForConnection.length === 0}
-                  onClick={handleRemoveConnection}
-                  className={`px-3 py-1.5 rounded text-[10px] uppercase font-mono font-bold transition-all flex items-center gap-1.5 border ${
-                    selectedSceneIdsForConnection.length > 0
-                      ? "bg-rose-950/25 text-rose-400 border-rose-900/30 hover:bg-rose-900 hover:text-white cursor-pointer"
-                      : "bg-zinc-850/10 text-zinc-600 border-transparent cursor-not-allowed"
-                  }`}
-                  title="Desvincular todas as cenas selecionadas para que fiquem independentes"
-                >
-                  <Unlink size={12} />
-                  <span>Desvincular</span>
-                </button>
-
-                {/* Exit/Cancel */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsConnectionMode(false);
-                    setSelectedSceneIdsForConnection([]);
-                  }}
-                  className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-stone-400 hover:text-white rounded text-[10px] uppercase font-mono font-bold cursor-pointer transition-all"
-                >
-                  Sair
-                </button>
-              </div>
-            </div>
-
-            <div className="text-[10px] leading-relaxed text-stone-400 font-sans italic bg-stone-950/40 p-3 rounded border border-zinc-850">
-              💡 <strong>Garantia de Consistência Narrativa:</strong> Ao conectar cenas em um grupo, as referências de imagem (se houver), os prompts e descrições são automaticamente injetados no sistema do Diretor de Arte AI. Quando você for refinar ou geração de imagens de uma cena do grupo, a IA saberá do visual das outras cenas vinculadas, mantendo o mesmo ator, roupas, iluminação e estilo artístico.
-            </div>
-          </div>
-        </div>
-      )}
       </div>
 
       {/* Main Workplace Layout */}
@@ -7249,37 +7077,38 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
                         {/* Dynamic Gemini Models list */}
                         <div className="space-y-3 pt-3 border-t border-[#2b2b2b]">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="text-[10px] uppercase tracking-wider text-[#D4AF37] font-mono font-bold">
-                              Modelos Gemini Disponíveis
+                              Catálogo de modelos Gemini
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => fetchAvailableModels("gemini")}
-                              disabled={geminiSearchStatus === "searching"}
-                              className={`text-[9px] uppercase font-mono px-2 py-0.5 rounded border transition-all cursor-pointer disabled:opacity-50 ${
-                                geminiSearchStatus === "success"
-                                  ? "bg-emerald-950/40 border-emerald-900/60 text-emerald-400 font-bold"
-                                  : geminiSearchStatus === "error"
-                                  ? "bg-rose-950/40 border-rose-900/60 text-rose-400 font-bold"
-                                  : "border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
-                              }`}
-                            >
-                              {geminiSearchStatus === "searching" && "⏳ Buscando..."}
-                              {geminiSearchStatus === "success" && "✓ Atualizado!"}
-                              {geminiSearchStatus === "error" && "✗ Falha!"}
-                              {geminiSearchStatus === "idle" && "🔎 Buscar Online"}
-                            </button>
+                            <div className="flex items-center gap-2">
+                              {geminiSearchStatus === "success" && (
+                                <span className="text-[9px] font-mono text-emerald-400">✓ Atualizado</span>
+                              )}
+                              {geminiSearchStatus === "error" && (
+                                <span className="text-[9px] font-mono text-rose-400">⚠ Consulta incompleta</span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => fetchAvailableModels("gemini")}
+                                disabled={geminiSearchStatus === "searching"}
+                                className="text-[9px] uppercase font-mono px-2 py-0.5 rounded border border-zinc-700 text-zinc-200 hover:text-white hover:border-[#D4AF37]/60 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {geminiSearchStatus === "searching"
+                                  ? "⏳ Buscando..."
+                                  : geminiSearchStatus === "idle"
+                                  ? "🔎 Buscar online"
+                                  : "↻ Atualizar agora"}
+                              </button>
+                            </div>
                           </div>
+                          <ModelCatalogStatus provider="gemini" result={modelCatalog.gemini} message={modelSearchMessages.gemini} />
                           
                           <div className="space-y-2 max-h-48 overflow-y-auto bg-black/20 p-2.5 rounded border border-[#222]">
                             <div className="space-y-1">
                               <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Prompt (Clique para Habilitar/Desabilitar na Interface):</span>
                               <div className="flex flex-wrap gap-1">
-                                {sortByPrice(availableModels.gemini?.text && availableModels.gemini.text.length > 0 
-                                  ? availableModels.gemini.text 
-                                  : ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-pro", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-pro"]
-                                ).map((m) => {
+                                {sortModels(availableModels.gemini.text).map((m) => {
                                   const isEnabled = enabledPromptModels.includes(m);
                                   const priceInfo = getModelPriceInfo(m);
                                   return (
@@ -7292,7 +7121,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                                           ? "bg-[#D4AF37] text-black font-bold border-[#D4AF37]"
                                           : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:text-zinc-300"
                                       }`}
-                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
+                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Consultado em: ${priceInfo.updatedAt}\nFonte: ${priceInfo.source}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
                                     >
                                       {isEnabled ? "✓ " : ""}{m}
                                     </button>
@@ -7301,27 +7130,22 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                               </div>
                             </div>
                             <div className="space-y-1 pt-2 border-t border-[#222]">
-                              <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Imagem (Ordenado por preço. Hover p/ consultar):</span>
+                              <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Imagem (Ordem alfabética. Passe o mouse para consultar preço):</span>
                               <div className="flex flex-wrap gap-1">
-                                {[
-                                  { id: "nano_banana", name: "NB2 Lite" },
-                                  { id: "nano_banana_pro", name: "NB Pro" },
-                                  { id: "nano_banana_2", name: "NB2" },
-                                  ...sortByPrice((availableModels.gemini?.image || []).filter(m => !["nano_banana", "nano_banana_pro", "nano_banana_2"].includes(m))).map(m => ({ id: m, name: m }))
-                                ].map((item) => {
-                                  const isEnabled = enabledImageModels.includes(item.id);
+                                {buildGeminiImageModelChoices(availableModels.gemini?.image || [], modelCatalog.gemini?.status).map((item) => {
+                                  const isEnabled = isImageModelChoiceEnabled(enabledImageModels, item);
                                   const priceInfo = getModelPriceInfo(item.id);
                                   return (
                                     <button
-                                      key={item.id}
+                                      key={item.canonicalId}
                                       type="button"
-                                      onClick={() => toggleEnabledImageModel(item.id)}
+                                      onClick={() => toggleEnabledImageModel(item.id, item.canonicalId)}
                                       className={`px-2 py-0.5 text-[9px] rounded font-mono border transition-all cursor-pointer select-none ${
                                         isEnabled
                                           ? "bg-[#D4AF37] text-black font-bold border-[#D4AF37]"
                                           : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:text-zinc-300"
                                       }`}
-                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
+                                      title={`${item.canonicalId !== item.id ? `Modelo: ${item.canonicalId}\n` : ""}💰 Valor: ${priceInfo.priceLabel} | 📅 Consultado em: ${priceInfo.updatedAt}\nFonte: ${priceInfo.source}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
                                     >
                                       {isEnabled ? "✓ " : ""}{item.name}
                                     </button>
@@ -7482,37 +7306,38 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
 
                         {/* Dynamic OpenAI Models list */}
                         <div className="space-y-3 pt-3 border-t border-[#2b2b2b]">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2">
                             <span className="text-[10px] uppercase tracking-wider text-[#D4AF37] font-mono font-bold">
-                              Modelos OpenAI Disponíveis (Ordenados por Preço)
+                              Catálogo de modelos OpenAI
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => fetchAvailableModels("openai")}
-                              disabled={openaiSearchStatus === "searching"}
-                              className={`text-[9px] uppercase font-mono px-2 py-0.5 rounded border transition-all cursor-pointer disabled:opacity-50 ${
-                                openaiSearchStatus === "success"
-                                  ? "bg-emerald-950/40 border-emerald-900/60 text-emerald-400 font-bold"
-                                  : openaiSearchStatus === "error"
-                                  ? "bg-rose-950/40 border-rose-900/60 text-rose-400 font-bold"
-                                  : "border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700"
-                              }`}
-                            >
-                              {openaiSearchStatus === "searching" && "⏳ Buscando..."}
-                              {openaiSearchStatus === "success" && "✓ Atualizado!"}
-                              {openaiSearchStatus === "error" && "✗ Falha!"}
-                              {openaiSearchStatus === "idle" && "🔎 Buscar Online"}
-                            </button>
+                            <div className="flex items-center gap-2">
+                              {openaiSearchStatus === "success" && (
+                                <span className="text-[9px] font-mono text-emerald-400">✓ Atualizado</span>
+                              )}
+                              {openaiSearchStatus === "error" && (
+                                <span className="text-[9px] font-mono text-rose-400">⚠ Consulta incompleta</span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => fetchAvailableModels("openai")}
+                                disabled={openaiSearchStatus === "searching"}
+                                className="text-[9px] uppercase font-mono px-2 py-0.5 rounded border border-zinc-700 text-zinc-200 hover:text-white hover:border-[#D4AF37]/60 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {openaiSearchStatus === "searching"
+                                  ? "⏳ Buscando..."
+                                  : openaiSearchStatus === "idle"
+                                  ? "🔎 Buscar online"
+                                  : "↻ Atualizar agora"}
+                              </button>
+                            </div>
                           </div>
+                          <ModelCatalogStatus provider="openai" result={modelCatalog.openai} message={modelSearchMessages.openai} />
                           
                           <div className="space-y-2 max-h-48 overflow-y-auto bg-black/20 p-2.5 rounded border border-[#222]">
                             <div className="space-y-1">
                               <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Prompt (Clique para Habilitar/Desabilitar. Hover p/ consultar preço):</span>
                               <div className="flex flex-wrap gap-1">
-                                {sortByPrice(availableModels.openai?.text && availableModels.openai.text.length > 0 
-                                  ? availableModels.openai.text 
-                                  : ["gpt-4o-mini", "gpt-4o", "gpt-5", "gpt-5-pro", "gpt-5-mini", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol", "o1", "o1-mini", "o3-mini"]
-                                ).map((m) => {
+                                {sortModels(availableModels.openai.text).map((m) => {
                                   const isEnabled = enabledPromptModels.includes(m);
                                   const priceInfo = getModelPriceInfo(m);
                                   return (
@@ -7525,7 +7350,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                                           ? "bg-[#D4AF37] text-black font-bold border-[#D4AF37]"
                                           : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:text-zinc-300"
                                       }`}
-                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
+                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Consultado em: ${priceInfo.updatedAt}\nFonte: ${priceInfo.source}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
                                     >
                                       {isEnabled ? "✓ " : ""}{m}
                                     </button>
@@ -7536,10 +7361,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                             <div className="space-y-1 pt-2 border-t border-[#222]">
                               <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Imagem (Clique para Habilitar/Desabilitar. Hover p/ consultar preço):</span>
                               <div className="flex flex-wrap gap-1">
-                                {sortByPrice(availableModels.openai?.image && availableModels.openai.image.length > 0 
-                                  ? availableModels.openai.image 
-                                  : ["gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini", "chatgpt-image-latest", "dall-e-3", "dall-e-2"]
-                                ).map((m) => {
+                                {sortModels(availableModels.openai.image).map((m) => {
                                   const modelId = `openai:${m}`;
                                   const isEnabled = enabledImageModels.includes(modelId) || (m === "gpt-image-2" && enabledImageModels.includes("chatgpt_dalle3"));
                                   const priceInfo = getModelPriceInfo(m);
@@ -7548,13 +7370,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                                       key={m}
                                       type="button"
                                       onClick={() => {
-                                        setEnabledImageModels((prev) => {
-                                          if (prev.includes(modelId)) {
-                                            return prev.filter(x => x !== modelId && x !== "chatgpt_dalle3");
-                                          } else {
-                                            return [...prev, modelId];
-                                          }
-                                        });
+                                        toggleEnabledImageModel(modelId, m === "gpt-image-2" ? "chatgpt_dalle3" : undefined);
                                         setOpenAiDalleModel(m);
                                         setNotification(`✓ Modelo OpenAI (${m}) ${isEnabled ? "desativado" : "ativado"} nas cartelas!`);
                                       }}
@@ -7563,7 +7379,7 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                                           ? "bg-[#D4AF37] text-black font-bold border-[#D4AF37]"
                                           : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:text-zinc-300"
                                       }`}
-                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Atualizado em: ${priceInfo.updatedAt}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
+                                      title={`💰 Valor: ${priceInfo.priceLabel} | 📅 Consultado em: ${priceInfo.updatedAt}\nFonte: ${priceInfo.source}\n${isEnabled ? "Clique para desabilitar nas cartelas" : "Clique para habilitar nas cartelas"}`}
                                     >
                                       {isEnabled ? "✓ " : ""}OpenAI ({m})
                                     </button>
@@ -7574,15 +7390,14 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                             <div className="space-y-1 pt-2 border-t border-[#222]">
                               <span className="text-[8px] font-mono text-slate-400 uppercase tracking-widest block font-bold">Áudio (Modelo Padrão p/ Transcrição):</span>
                               <div className="flex flex-wrap gap-1">
-                                {sortByPrice(availableModels.openai?.audio && availableModels.openai.audio.length > 0 
-                                  ? availableModels.openai.audio 
-                                  : ["whisper-1"]
-                                ).map((m) => {
+                                {sortModels(availableModels.openai.audio).map((m) => {
                                   const isEnabled = openAiAudioModel === m;
+                                  const priceInfo = getModelPriceInfo(m);
                                   return (
                                     <button
                                       key={m}
                                       type="button"
+                                      title={`${priceInfo.priceLabel} | Consultado em: ${priceInfo.updatedAt}\nFonte: ${priceInfo.source}`}
                                       onClick={() => {
                                         setOpenAiAudioModel(m);
                                         localStorage.setItem("ethos_openai_audio_model", m);
@@ -8339,10 +8154,25 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               </div>
             )}
 
-            {/* Card Flow List */}
-            {scenes.length > 0 ? (
+            {/* Card Flow List or Compact Connection Grid */}
+            {scenes.length > 0 && isConnectionMode ? (
+              <SceneConnectionGrid
+                scenes={scenes}
+                groups={connectionGroups}
+                initialActiveGroupId={connectionInitialGroupId}
+                focusedSceneId={focusedSceneId}
+                consecutiveNumbering={consecutiveNumbering}
+                libraryEntries={library.state?.entries || []}
+                hasSessionChanges={hasConnectionSessionChanges}
+                onChange={handleChangeConnections}
+                onClose={handleCloseConnectionMode}
+                onRevertSession={handleRevertConnectionSession}
+              />
+            ) : scenes.length > 0 ? (
               <div className="space-y-6 flex-1 pr-1 pb-16 overflow-y-visible">
-                {scenes.map((scene, index) => (
+                {scenes.map((scene, index) => {
+                  const sceneConnectedLinks = getConnectedScenesForScene(scene, scenes, connectionGroups);
+                  return (
                   <div
                     key={`${scene.id}-${index}`}
                     id={`scene-card-${scene.id}`}
@@ -8392,10 +8222,9 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                         setNotification(val ? "Numeração linear contínua ativada." : "Subnumeração hierárquica ativada.");
                       }}
                       connectionGroups={connectionGroups}
-                      isConnectionMode={isConnectionMode}
-                      selectedSceneIdsForConnection={selectedSceneIdsForConnection}
-                      onToggleSceneSelection={handleToggleSceneSelection}
-                      connectedScenes={scene.connectionGroupId ? scenes.filter(s => s.connectionGroupId === scene.connectionGroupId && s.id !== scene.id) : undefined}
+                      connectedScenes={sceneConnectedLinks.map(l => l.scene)}
+                      connectedSceneLinks={sceneConnectedLinks}
+                      onOpenConnectionForGroup={(groupId, sceneId) => enterConnectionMode(groupId, sceneId)}
                       availableModels={availableModels}
                       ollamaModels={ollamaModels}
                       enabledPromptModels={enabledPromptModels}
@@ -8414,7 +8243,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
                       onDismissStudioDraft={handleDismissStudioDraft}
                     />
                   </div>
-                ))}
+                  );
+                })}
 
                 {/* Add blank button helper block at the bottom */}
                 <div className="pt-4 flex justify-center">
@@ -8531,6 +8361,8 @@ Current Prompt: "${nextToGenerate.prompt || ""}"`;
               }
               setProjectFolder(targetDir || derived);
               setAudioNarrationUrl(undefined); setOriginalAudioPath(undefined); setIsAudioMissing(false); setHistory([]); setRedoStack([]);
+              setConnectionGroups(createDefaultConnectionGroups());
+              setIsConnectionMode(false);
               // Clear editor state only; preserve other documents.
               setScenes([]);
               setSessionImageArchive([]);

@@ -8,7 +8,7 @@ test("selecting a version restores its metadata, saves, and preserves Undo/Redo;
   const source = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const start = source.indexOf("  const handleUpdateScene =");
   const end = source.indexOf("  // State and Ref for sequential image rendering queue", start);
-  const helpers = source.slice(source.indexOf("export const getCanonicalImageKey"), source.indexOf("interface ModelPriceInfo")).replace(/^export /gm, "");
+  const helpers = source.slice(source.indexOf("export const getCanonicalImageKey"), source.indexOf("export default function App")).replace(/^export /gm, "");
   const versions = [
     { id: "a", url: "/projects/demo/imagens/a.png", prompt: "prompt A", description: "A", letter: "A" },
     { id: "b", url: "/projects/demo/imagens/b.png", prompt: "prompt B", description: "B", letter: "B" },

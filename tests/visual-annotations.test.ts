@@ -38,6 +38,7 @@ import {
 } from "../src/lib/visualAnnotations";
 import { createQueueOperationController } from "../src/lib/batchGenerationUtils";
 import { isSameImage } from "../src/lib/imageUtils";
+import { resolveGroupInheritedAssetRefs, sanitizeAssetRefsForHistory } from "../src/lib/sceneConnections";
 import { changeStudioBackground, collectStudioVersions } from "../src/lib/studioVersions";
 
 test("visualAnnotations: unified prompt enforces PRESERVE > general & CHANGE, distinguishes all 4 image roles, and flags contradictions", () => {
@@ -534,6 +535,7 @@ test("interaction: open Studio compares candidates; closed Studio applies the re
       return [val, (next: any) => { val = typeof next === "function" ? next(val) : next; }];
     },
     scenes: [structuredClone(initialScene)],
+    connectionGroups: [],
     projectFolder: "p1",
     persistence: { currentLocation: () => ({ id: "p1" }) },
     customApiKey: "",
@@ -546,6 +548,8 @@ test("interaction: open Studio compares candidates; closed Studio applies the re
     prepareSceneAssets: async (text: string, refs: any[] = []) => ({ generationGuidelines: text, assetRefs: refs }),
     getCachedImage: async () => null,
     requestAssetRefs: async (refs: any[] = []) => structuredClone(refs),
+    resolveGroupInheritedAssetRefs,
+    sanitizeAssetRefsForHistory,
     structuredClone,
     appendAssetContinuity: (prompt: string) => prompt,
     unresolvedMentions: () => [],

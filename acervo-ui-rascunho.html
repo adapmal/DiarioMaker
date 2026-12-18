@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Rascunho v4 · Acervo — grade 2×2 + foto maior + quadradinhos + chip conectado</title>
+<style>
+  :root{
+    --bg:#0a0a0a; --panel:#161616; --panel2:#1a1a1a; --field:#080808;
+    --line:#333; --line2:#444; --gold:#D4AF37;
+    --txt:#e7e5e4; --muted:#a8a29e; --dim:#7a746e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 ui-sans-serif,system-ui,"Segoe UI",Roboto,sans-serif;padding:36px;display:flex;flex-direction:column;gap:36px;max-width:1100px;margin-inline:auto}
+  h1{font-size:15px;letter-spacing:.08em;text-transform:uppercase;color:var(--gold);margin:0 0 4px;font-weight:700}
+  .sub{color:var(--dim);font-size:12px;margin:0 0 20px;max-width:880px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px}
+  .panel h2{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--gold);margin:0 0 6px}
+  .panel .hint{font-size:12px;color:var(--muted);margin:0 0 16px}
+  .seclabel{font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:16px 0 8px}
+  .divider{border:none;border-top:1px solid var(--line);margin:20px 0 4px}
+
+  /* ===== A. editor de instruções ===== */
+  .editor{position:relative;background:var(--field);border:1px solid var(--line2);border-radius:10px;min-height:128px;display:flex;flex-direction:column}
+  .editor .text{flex:1;padding:12px 14px 56px;color:var(--txt);font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:break-word}
+  .caret{display:inline-block;width:2px;height:14px;background:var(--gold);vertical-align:text-bottom;margin-left:1px;animation:blink 1s steps(2) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .chip{position:relative;display:inline-flex;align-items:center;vertical-align:middle;font-size:11px;line-height:1.5;border:1px solid var(--gold);background:rgba(212,175,55,.12);color:var(--gold);border-radius:999px;margin:0 2px;white-space:nowrap;cursor:default}
+  .chip .seg{display:inline-flex;align-items:center;padding:1px 9px;line-height:1.5}
+  .chip .seg.name{font-weight:600}
+  .chip .seg.tipo{font-weight:400;border-left:1px solid rgba(212,175,55,.45);cursor:pointer;gap:4px}
+  .chip .seg.tipo:hover{background:rgba(212,175,55,.16)}
+  .chip .seg.tipo .chev{font-size:8px;opacity:.85}
+  .dd{position:absolute;top:calc(100% + 5px);right:0;min-width:180px;background:#1c1c1c;border:1px solid var(--line2);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.6);padding:4px;display:none;z-index:60;text-align:left;font-weight:400;color:var(--txt)}
+  .dd.open{display:block}
+  .dd .opt{display:flex;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:7px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap}
+  .dd .opt:hover{background:rgba(212,175,55,.12);color:var(--txt)}
+  .dd .opt.sel{color:var(--gold)}
+  .dd .opt .k{color:var(--dim);font-size:10px}
+  .suggest{position:absolute;left:10px;right:10px;bottom:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .suggest .lbl{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em;margin-right:2px}
+  .chip.ghost{background:transparent;border:1px solid rgba(212,175,55,.55);color:var(--muted);font-weight:400;opacity:.55;transition:.15s;cursor:pointer;padding:3px 10px}
+  .chip.ghost:hover{opacity:1;background:rgba(212,175,55,.1);color:var(--gold)}
+  .chip.ghost .plus{color:var(--gold)}
+
+  /* ===== B. painel de elementos ===== */
+  .search{display:flex;gap:8px}
+  .search input{flex:1;background:var(--field);border:1px solid var(--line2);border-radius:9px;color:var(--txt);font-size:12px;padding:9px 12px}
+  .search input:focus{outline:none;border-color:rgba(212,175,55,.5)}
+  .results{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  .addbtn{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);border:1px dashed var(--line2);background:transparent;border-radius:9px;padding:6px 12px;cursor:pointer}
+  .addbtn:hover{color:var(--gold);border-color:var(--gold)}
+  .createnew{display:flex;flex-wrap:wrap;gap:8px}
+  .createnew button{font-size:12px;color:var(--gold);border:1px solid rgba(212,175,55,.4);background:rgba(212,175,55,.06);border-radius:9px;padding:6px 12px;cursor:pointer}
+  .createnew button:hover{background:rgba(212,175,55,.15)}
+
+  /* grade 2x2 */
+  .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+  .card{background:var(--panel2);border:1px solid var(--line2);border-radius:12px;overflow:hidden}
+  .card .row{display:flex;gap:12px;align-items:stretch;padding:12px}
+  .thumb{width:72px;min-height:104px;border-radius:10px;background:radial-gradient(circle at 30% 30%,#3a3a3a,#181818);display:flex;align-items:center;justify-content:center;color:#9c968f;flex:0 0 auto;border:1px solid var(--line);cursor:pointer;transition:.15s}
+  .thumb:hover{border-color:var(--gold)}
+  .thumb svg{width:34px;height:34px}
+  .thumb.empty{background:linear-gradient(135deg,#1c1c1c,#0e0e0e)}
+  .card .meta{flex:1;min-width:0;display:flex;flex-direction:column}
+  .card .top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .badge{font-size:9px;letter-spacing:.06em;text-transform:uppercase;border:1px solid var(--line2);color:var(--muted);border-radius:999px;padding:2px 8px}
+  .badge.personagem{color:var(--gold);border-color:rgba(212,175,55,.5)}
+  .badge.objeto{color:#93c5fd;border-color:rgba(147,197,253,.4)}
+  .card .adj{margin-top:8px;flex:1;display:flex;flex-direction:column}
+  .card textarea{width:100%;background:var(--field);border:1px solid var(--line2);border-radius:8px;color:var(--txt);font-size:12px;padding:8px 10px;resize:vertical;min-height:36px;flex:1;font-family:inherit}
+  .card textarea:focus{outline:none;border-color:rgba(212,175,55,.5)}
+  .card .x{background:none;border:none;color:var(--dim);font-size:17px;cursor:pointer;padding:2px 6px;line-height:1;margin-left:auto}
+  .card .x:hover{color:#fca5a5}
+  .expand{display:flex;align-items:center;justify-content:center;gap:6px;font-size:11px;color:var(--gold);background:rgba(212,175,55,.06);border-top:1px solid var(--line);padding:7px;cursor:pointer;user-select:none}
+  .expand:hover{background:rgba(212,175,55,.12)}
+  .chev{transition:transform .15s;display:inline-block}
+  .sheet{display:none;border-top:1px solid var(--line);padding:14px;background:rgba(0,0,0,.25)}
+  .card.open .sheet{display:block}
+  .card.open .expand .chev{transform:rotate(180deg)}
+  .sheet .desc{font-size:12px;color:var(--muted);white-space:pre-wrap;margin:0 0 12px}
+  .sheet .fieldlabel{font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin:0 0 4px}
+  .sheet .refs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+  .sheet .mini{width:48px;height:48px;border-radius:8px;background:radial-gradient(circle at 30% 30%,#3a3a3a,#181818);border:1px solid var(--line)}
+  .sheet .actions{display:flex;gap:16px;flex-wrap:wrap}
+  .link{background:none;border:none;color:var(--gold);font-size:11px;text-decoration:underline;cursor:pointer;padding:0}
+  .footer{margin-top:16px;display:flex;align-items:flex-start;gap:8px;font-size:12px;color:var(--muted)}
+  .footer input{margin-top:3px}
+
+  /* pill nome+tipo do painel B (nome limpo, só o tipo colorido) */
+  .namepill{display:inline-flex;align-items:center;border:1px solid var(--gold);border-radius:999px;position:relative;font-size:12px;line-height:1.5;white-space:nowrap}
+  .namepill .seg{display:inline-flex;align-items:center;padding:1px 9px;line-height:1.5}
+  .namepill .seg.name{font-weight:600;color:var(--txt)}
+  .namepill .seg.tipo{background:rgba(212,175,55,.12);color:var(--gold);border-left:1px solid rgba(212,175,55,.45);cursor:pointer;gap:4px;font-weight:400}
+  .namepill .seg.tipo:hover{background:rgba(212,175,55,.2)}
+  .namepill .seg.tipo .chev{font-size:8px;opacity:.85}
+</style>
+</head>
+<body>
+  <div>
+    <h1>Rascunho v4 — Acervo</h1>
+    <p class="sub"><strong>(B)</strong> fichas em grade 2×2, foto maior (até a base do ajuste rápido), quadradinhos de referência de volta na ficha expandida, e o Tipo conectado ao nome (pill único com o nome limpo). <strong>(A)</strong> inalterado.</p>
+  </div>
+
+  <!-- ============ A. INSTRUÇÕES (inalterado) ============ -->
+  <div class="panel">
+    <h2>A · Instruções para criação</h2>
+    <p class="hint">Chip ativo = Nome | Tipo no mesmo pill. Clique no Tipo para trocar a versão. Sugestões = chips fantasma na base.</p>
+    <div class="editor">
+      <div class="text" id="instructionText">
+        Jesus caminha sobre o mar ao entardecer, com <span class="chip"><span class="seg name">São José</span><span class="seg tipo" data-dd>35 anos <span class="chev">▾</span></span><span class="dd"><span class="opt" data-v="28 anos">28 anos <span class="k">noivado</span></span><span class="opt sel" data-v="35 anos">35 anos <span class="k">Belém</span></span><span class="opt" data-v="42 anos">42 anos <span class="k">Egito</span></span></span></span> ao fundo, perto do barco.
+        <span class="caret"></span>
+      </div>
+      <div class="suggest" id="suggestStrip">
+        <span class="lbl">Sugerido</span>
+        <button class="chip ghost" data-name="Jesus" data-ver="33 anos"><span class="plus">+</span> Jesus · 33 anos</button>
+        <button class="chip ghost" data-name="São José" data-ver="28 anos"><span class="plus">+</span> São José · 28 anos</button>
+        <button class="chip ghost" data-name="Barco de pesca" data-ver=""><span class="plus">+</span> Barco de pesca</button>
+        <button class="chip ghost" data-name="Mar da Galileia" data-ver=""><span class="plus">+</span> Mar da Galileia</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ B. ELEMENTOS ============ -->
+  <div class="panel">
+    <h2>B · Elementos desta cena</h2>
+    <p class="hint">Fichas em grade, duas por linha. Foto maior, descendo até a base do campo de ajuste rápido. Ficha expandida mostra os quadradinhos do acervo.</p>
+
+    <div class="seclabel">Nesta cena — 3</div>
+    <div class="cards">
+      <!-- card 1: com foto, EXPANDIDO (ocupa a linha toda) -->
+      <div class="card open" data-card>
+        <div class="row">
+          <div class="thumb" data-expand role="button" aria-label="Expandir ficha"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="9" r="4" stroke="#b7b0a8" stroke-width="1.6"/><path d="M4 20c0-4 3.5-6.5 8-6.5s8 2.5 8 6.5" stroke="#b7b0a8" stroke-width="1.6" stroke-linecap="round"/></svg></div>
+          <div class="meta">
+            <div class="top">
+              <span class="namepill"><span class="seg name">São José</span><span class="seg tipo" data-dd>35 anos <span class="chev">▾</span></span><span class="dd"><span class="opt" data-v="28 anos">28 anos <span class="k">noivado</span></span><span class="opt sel" data-v="35 anos">35 anos <span class="k">Belém</span></span><span class="opt" data-v="42 anos">42 anos <span class="k">Egito</span></span></span></span>
+              <span class="badge personagem">Personagem</span>
+              <button class="x" data-remove title="Remover da cena">×</button>
+            </div>
+            <div class="adj"><textarea placeholder="Ajuste rápido nesta cena (ex.: roupa vermelha, expressão serena)…">Roupa toda vermelha, representado como Rei; manter o rosto.</textarea></div>
+          </div>
+        </div>
+        <div class="sheet">
+          <p class="fieldlabel">Descrição</p>
+          <p class="desc">Homem robusto de meia-idade, pele morena, barba e cabelo escuros, mãos calejadas de carpinteiro.<br/>Versão 35 anos: barba cheia, túnica de lã crua, manto marrom.</p>
+          <p class="fieldlabel">Referências do acervo</p>
+          <div class="refs"><div class="mini"></div><div class="mini"></div><div class="mini"></div><div class="mini"></div></div>
+          <div class="actions"><button class="link">Usar imagem atual como referência</button><button class="link">Atualizar cópia com o acervo</button><button class="link">Salvar como novo verbete</button></div>
+        </div>
+        <div class="expand" data-expand>Ficha completa <span class="chev">▾</span></div>
+      </div>
+
+      <!-- card 2: compacto, sem foto (temporário) -->
+      <div class="card" data-card>
+        <div class="row">
+          <div class="thumb empty" data-expand role="button" aria-label="Expandir ficha"><svg viewBox="0 0 24 24" fill="none"><rect x="7" y="3" width="10" height="18" rx="3" stroke="#7a746e" stroke-width="1.6"/><path d="M12 3v18" stroke="#7a746e" stroke-width="1.2"/></svg></div>
+          <div class="meta">
+            <div class="top"><span class="namepill"><span class="seg name">Cajado</span></span><span class="badge objeto">Objeto</span><button class="x" data-remove title="Remover da cena">×</button></div>
+            <div class="adj"><textarea placeholder="Ajuste rápido nesta cena…"></textarea></div>
+          </div>
+        </div>
+        <div class="expand" data-expand>Ficha completa <span class="chev">▾</span></div>
+      </div>
+
+      <!-- card 3: compacto, com foto -->
+      <div class="card" data-card>
+        <div class="row">
+          <div class="thumb" data-expand role="button" aria-label="Expandir ficha"><svg viewBox="0 0 24 24" fill="none"><path d="M3 21h18M5 21V9l7-6 7 6v12M9 21v-6h6v6" stroke="#b7b0a8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+          <div class="meta">
+            <div class="top"><span class="namepill"><span class="seg name">Templo</span><span class="seg tipo" data-dd>interior <span class="chev">▾</span></span><span class="dd"><span class="opt" data-v="interior">interior <span class="k">sala</span></span><span class="opt sel" data-v="exterior">exterior <span class="k">pátio</span></span></span></span><span class="badge personagem">Cenário</span><button class="x" data-remove title="Remover da cena">×</button></div>
+            <div class="adj"><textarea placeholder="Ajuste rápido nesta cena…"></textarea></div>
+          </div>
+        </div>
+        <div class="expand" data-expand>Ficha completa <span class="chev">▾</span></div>
+      </div>
+    </div>
+
+    <div class="footer"><input type="checkbox" id="textOnly" /><label for="textOnly">Usar apenas as descrições do acervo nesta cena (sem enviar suas imagens de referência).</label></div>
+
+    <hr class="divider" />
+
+    <div class="seclabel">Adicionar à cena — Buscar no acervo</div>
+    <div class="search"><input placeholder="Buscar personagem, objeto ou cenário…" value="josé" /></div>
+    <div class="results">
+      <button class="addbtn">+ Jesus · 33 anos</button>
+      <button class="addbtn">+ São José · 28 anos</button>
+      <button class="addbtn">+ São José · 42 anos</button>
+    </div>
+
+    <div class="seclabel">Sugerido pelo texto</div>
+    <div class="results">
+      <button class="chip ghost" data-name="Jesus" data-ver="33 anos"><span class="plus">+</span> Jesus · 33 anos</button>
+      <button class="chip ghost" data-name="Barco de pesca" data-ver=""><span class="plus">+</span> Barco de pesca</button>
+    </div>
+
+    <div class="seclabel">Criar temporário (fica só neste projeto)</div>
+    <div class="createnew">
+      <button>+ Personagem</button><button>+ Objeto</button><button>+ Cenário</button>
+    </div>
+  </div>
+
+  <script>
+    // dropdown por delegação (funciona para .chip e .namepill)
+    document.addEventListener('click', e => {
+      const opt = e.target.closest('.dd .opt');
+      if (opt) {
+        const dd = opt.closest('.dd');
+        const pill = dd.closest('.chip, .namepill');
+        const tipo = pill.querySelector('.seg.tipo');
+        const v = opt.dataset.v;
+        Array.from(tipo.childNodes).forEach(n => { if (n.nodeType === 3) n.remove(); });
+        tipo.insertBefore(document.createTextNode(v + ' '), tipo.querySelector('.chev'));
+        dd.querySelectorAll('.opt').forEach(o => o.classList.remove('sel'));
+        opt.classList.add('sel');
+        dd.classList.remove('open');
+        return;
+      }
+      const tipo = e.target.closest('.seg.tipo[data-dd]');
+      if (tipo) {
+        const dd = tipo.closest('.chip, .namepill').querySelector('.dd');
+        const wasOpen = dd.classList.contains('open');
+        document.querySelectorAll('.dd.open').forEach(o => o.classList.remove('open'));
+        if (!wasOpen) dd.classList.add('open');
+        return;
+      }
+      document.querySelectorAll('.dd.open').forEach(o => o.classList.remove('open'));
+    });
+
+    // sugestão fantasma → vira chip ativo dentro do texto (A)
+    document.querySelectorAll('.chip.ghost').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const text = document.getElementById('instructionText');
+        const caret = text ? text.querySelector('.caret') : null;
+        if (caret) {
+          const chip = document.createElement('span');
+          chip.className = 'chip';
+          const name = btn.dataset.name || btn.textContent.replace('+', '').trim();
+          const ver = btn.dataset.ver || '';
+          chip.innerHTML = '<span class="seg name">' + name + '</span>' + (ver ? '<span class="seg tipo" data-dd>' + ver + ' <span class="chev">▾</span></span><span class="dd"></span>' : '');
+          text.insertBefore(chip, caret);
+        }
+        btn.remove();
+      });
+    });
+
+    // expandir / recolher ficha
+    document.querySelectorAll('[data-expand]').forEach(el => {
+      el.addEventListener('click', () => el.closest('[data-card]').classList.toggle('open'));
+    });
+    document.querySelectorAll('[data-remove]').forEach(btn => {
+      btn.addEventListener('click', e => { e.stopPropagation(); btn.closest('[data-card]').remove(); });
+    });
+  </script>
+</body>
+</html>

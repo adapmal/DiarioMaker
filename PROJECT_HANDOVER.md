@@ -288,4 +288,192 @@ documento. Os testes cobrem conclusão em segundo plano, edições concorrentes,
 histórico, cancelamento, resolução dos nomes e atalhos; a UI também foi conferida
 em uma página isolada, sem gerar imagens pagas.
 
+## 10. Chamadas visíveis e histórico completo do Estúdio — 11/12/2026
+
+Chamadas `@` vinculadas têm fundo azul dentro do campo de instruções. Chamadas
+sem vínculo continuam brancas sobre o fundo escuro. O realce é uma camada de
+texto sincronizada à caixa de edição; não usa imagens e não modifica o texto
+copiado ou salvo. O painel **Elementos da cena** tem rolagem própria, sem
+propagação para as cartelas, e **Ajuste rápido / variação nesta cena** aparece
+logo abaixo do nome do elemento, editando suas instruções locais em `overrides`.
+
+O Estúdio oferece uma galeria de versões com prévias maiores, indicação de
+**Ativa na cartela** e **Fundo de edição**, botão **Tornar ativa** e ampliação.
+Selecionar uma prévia muda apenas o fundo usado para editar. Fechar e reabrir
+sempre mostra a imagem ativa da cartela e mantém as anotações, posições, pedido
+geral e referências pendentes, mesmo que tenham sido escritos sobre outro fundo.
+É possível voltar à original ou a qualquer resultado intermediário disponível.
+
+`studioVersions.ts` reúne versões, imagens das rodadas e tentativas, bases de
+edição e registros da mesma cena no acervo da sessão, sem duplicar as imagens.
+Resultados novos entram no histórico mesmo antes de serem ativados. Foram
+removidos os cortes automáticos de seis versões, quatro versões no Desfazer e
+vinte tentativas. `ImageVersion.baseImageUrl` e `VisualMarkerCandidate.baseImageUrl`
+registram a origem, permitindo identificar gerações derivadas sucessivas. A
+persistência materializa essas URLs como as demais imagens do projeto. Dados
+antigos são reunidos a partir dos registros existentes; arquivos e históricos
+já eliminados não podem ser reconstruídos por essa migração.
+
+Validação: 94 testes, incluindo realce exato dos vínculos, histórico acima dos
+limites antigos, linhagem das imagens, reabertura e anotações pendentes. A
+conferência no navegador incluiu rolagem por mouse sem movimentar o fundo e o
+ciclo de ativar B, editar sobre C, fechar e reabrir em B, recuperando depois A.
+
+## 11. Editor e fichas do Acervo — 13/12/2026
+
+`ACERVO_UI_ESPECIFICACAO.md` e `acervo-ui-rascunho.html` orientam a interface.
+O campo de instruções usa `MentionEditor.tsx` com `contenteditable`; o documento
+salvo continua sendo texto com chamadas `@`, acompanhado dos mesmos `assetRefs`.
+`mentionDocument.ts` converte seleção e conteúdo entre DOM e texto, sem armazenar
+HTML. Copiar mantém as chamadas originais; colar aceita texto simples. Menções
+vinculadas são chips atômicos `[Nome | Versão ▾]`, substituindo o antigo realce azul
+descrito na seção 10. A versão pode ser trocada no próprio campo. Menções sem
+vínculo continuam como texto comum. Não há imagens no editor de instruções.
+
+Autocomplete, Ctrl+Enter e Ctrl+Shift+Enter continuam no campo. `mentionHistory.ts`
+agrupa digitação e apagamentos contínuos em operações (até 100 estados), bloqueia o
+reagrupamento logo após Undo/Redo (`coalesceBlocked`) para iniciar nova operação,
+preserva a posição/seleção exata e coordena a sincronização com o histórico global
+via `GuidelinesSyncSession` (a primeira divergência real da sessão de foco —
+inclusive via Refazer local antes do debounce de 500 ms — registra 1 entrada global;
+os demais passos locais usam `skipHistory: true`, preservando a pilha de 12 estados
+e o Refazer global). `applySelectedAsset` revalida as fronteiras completas do token
+`@` (caracteres anterior e posterior), a unicidade da menção e o limite de 24
+elementos contra o estado ao vivo após o carregamento assíncrono de referências.
+Sugestões locais aparecem como chips discretos na base interna da caixa e só são
+adicionadas por escolha do usuário. Sugestões ambíguas abrem a escolha explícita
+da versão. Elementos temporários ou sem versões cadastradas (`canChooseAssetVersion`)
+não exibem seta de seleção inexistente.
+
+`SceneAssetPanel.tsx` exibe duas colunas, uma em telas estreitas. Cada ficha tem
+foto de 72 px, ajuste rápido sempre acessível e expansão apenas na própria coluna.
+Referências copiadas do acervo aparecem em miniaturas de 48 px; referências
+adicionais continuam editáveis no accordion. A ordem é: elementos selecionados,
+opção de usar somente descrições, busca/sugestões e criação temporária. O painel
+retém a rolagem e o foco. `AssetVersionMenu.tsx` oferece somente versões do verbete
+selecionado, fecha ao rolar externamente ou redimensionar, e responde a `Esc` e
+setas mesmo em estados sem botões. Trocar versão preserva `id`, `mention` e
+`overrides`, usando `snapshotAsset` para a nova cópia de descrições e imagens.
+
+## 12. Buscar online: modelos e preços — 13/12/2026
+
+O endpoint `GET /api/storyboard/available-models` aceita `provider=gemini|openai|all`
+e `refreshPrices=1`. A resolução de credenciais é uniforme com as demais rotas
+(`resolveProviderApiKey` / `resolveServerApiKey`): cabeçalhos
+`x-gemini-key`/`x-openai-key` → chaves persistidas em `api_secrets.json` via
+`loadUserConfig()` → variáveis de ambiente do servidor; nunca na URL. A resposta
+por provedor contém `status`, `models`, `checkedAt`, `message` e um catálogo
+`pricing` separado.
+
+`server/modelCatalog.ts` percorre a paginação REST do Gemini, respeita métodos de
+geração suportados e separa texto, imagem e transcrição. Isso substitui a leitura
+incorreta do Pager do SDK como Array. OpenAI consulta `/v1/models`. Falhas,
+ausência de chave e listas vazias são resultados distintos. Nenhuma lista fixa
+é devolvida como consulta bem-sucedida. As consultas têm prazo de 12 segundos e
+erros não repassam corpos de resposta que possam conter credenciais.
+
+`server/modelPricing.ts` consulta as versões Markdown das tabelas oficiais de
+OpenAI e Gemini. O parser reconhece tarifas Standard, seus cabeçalhos/unidades,
+modalidades e condições de contexto/resolução. Não estima um custo fixo por
+imagem nem presume gratuidade. Identificadores sem correspondência exata exibem
+“Preço não verificado”. Cada preço guarda fonte e data de consulta. Mudança de
+formato desconhecida é tratada como indisponibilidade, sem inventar valores.
+
+O cache de preços é público, em memória, por 10 minutos; consultas concorrentes
+compartilham o mesmo carregamento. O botão força a renovação. Falhas preservam
+preços anteriores com sua data e status de consulta antiga. Não se trata de uma
+cotação da conta ou de confirmação de saldo, cota ou acesso à geração.
+
+`useModelCatalog.ts` trata cada provedor separadamente, cancela consultas
+substituídas, ignora respostas atrasadas e preserva listas anteriores em erros.
+A busca automática aguarda 800 ms após edição da chave, em vez de consultar a
+cada tecla. `ModelCatalogStatus.tsx` distingue o resultado dos modelos do resultado
+dos preços e oferece o link oficial. A ordem das listas é alfabética: preços por
+token, minuto e imagem não constituem uma escala única de custo.
+
+`IMAGE_MODEL_ALIASES` é compartilhado entre preços, geração e deduplicação da
+lista de imagem Gemini (`buildGeminiImageModelChoices` / `toggleImageModelSelection`),
+evitando duplicar alias e ID canônico enquanto preserva seleções salvas e mantém
+correspondência exata de preços para variantes `-preview`. O botão de consulta
+exibe `Buscar online` / `Atualizar agora` com o resultado da última consulta ao
+lado. A geração reconhece também IDs `gemini-nano-banana-*`.
+Os testes automatizados (112) cobrem paginação, resolução de chaves, erros,
+classificação, formatos de preço, mudança da ordem das colunas, preservação de
+cache, deduplicação de aliases, histórico agrupado e pós-Undo/Redo, integração
+local-global de 12 posições, fronteiras de concorrência em `select()`, listeners
+de rolagem/`Esc`/teclado do `AssetVersionMenu` e ocultação de versões em elementos
+sem versões. A persistência de projetos, Base64 e corte 16:9 permanecem nos
+fluxos existentes.
+
+## Referências de geração do Acervo — 15/12/2026
+
+O servidor usa Sharp para criar cópias WebP (qualidade 86, lado maior até
+1024 px, orientação corrigida, sem ampliar, com transparência) em
+`library_local/generation/entry-<id>/<sha256>-v1-1024-q86.webp`.
+O cache é local e descartável. Não integra as revisões nem o push Global.
+É preparado ao iniciar, salvar e receber por pull; cópias truncadas ou com
+payload corrompido (mesmo com cabeçalho RIFF/WEBP válido) são detectadas por
+decodificação completa via Sharp (`metadata` + `stats`) e regeneradas
+automaticamente, e arquivos/pastas órfãos são removidos ao editar, excluir
+verbetes (`removeLocal`) ou aquecer o cache. A rota
+`GET /api/library/generation/:id/:name` valida pertencimento ao verbete salvo
+antes de criar ou servir cópias. Instale as dependências nativas do Sharp na
+plataforma alvo.
+
+`referenceSelection.ts` escolhe até três imagens por elemento antes de resolver
+os dados, aplicando hierarquia estrita por finalidade (`Cena > Versão > Base`):
+uma finalidade presente na Versão substitui integralmente a mesma finalidade da
+Base, e segundos ângulos nunca são puxados de uma origem inferior substituída.
+A identidade/sujeito principal ocupa sempre o Rank 0 (preservada sob restrição
+de vagas), seguida pelos extras explícitos da cena (até 2 por finalidade) e pelas
+demais finalidades da Versão e da Base complementar. Versões com fotos holísticas
+(`general`/`sheet`) não herdam `identity`/`costume`/`general`/`sheet` da Base,
+enquanto versões apenas de figurino/ambiente mantêm a identidade da Base. Na
+geração de ficha visual (`fillSamePurpose`), aceita até 4 ângulos da origem
+vencedora. Distribui até 16 vagas reservando as imagens explícitas do Estúdio e
+da cartela. O modo texto dispensa leitura de imagens na preparação da requisição.
+
+Os projetos conservam as referências completas. Novos vínculos registram a
+origem e o caminho por hash. Para vínculos antigos, a recuperação desses dados
+exige revisão e ID correspondentes. Sem o original local, o navegador compacta
+a cópia preservada no projeto. Os campos assetRefsUsed mantêm o conjunto
+disponível na cena, não um registro de faturamento ou dos arquivos transmitidos.
+
+## Conexão entre Cenas — modo grade, múltiplos grupos e instrução geral — 15/12/2026
+
+O recurso **Conectar Cenas** foi evoluído conforme `scene_connections_proposal.md`,
+`scene_connections_plan.md` e `scene_connections_mockup.html`:
+
+- `src/types.ts`: adicionados `StoryboardScene.connectionGroupIds?: string[]`
+  (mantendo `connectionGroupId?: string` sincronizado como espelho legado) e
+  `ConnectionGroup.instruction?: string`.
+- `src/lib/sceneConnections.ts`: helpers puros para leitura retrocompatível
+  (`getSceneGroupIds`), pertencimento multi-grupo, `Shift+Clique` em intervalo
+  (`applyRangeToggle`), CRUD de grupos com paleta de 8 cores de alto contraste,
+  deduplicação de cenas conectadas (`getConnectedScenesForScene`), clonagem/união
+  em dividir/mesclar cenas, rascunho de sessão e montagem do bloco de continuidade
+  (`buildGroupContinuityContext`) com deduplicação de `@chips` entre instrução
+  individual da cartela e instruções dos grupos.
+- `src/components/SceneConnectionGrid.tsx`: substitui a lista vertical ao entrar
+  em **Conectar Cenas** por grade responsiva com densidade P/M/G, barra superior
+  fixa de grupos (ciclo de clique no chip: 1º ativa, 2º abre editor inline com
+  salvamento automático por caractere + `@chips` de personagens + swatches,
+  3º fecha; criar/excluir inline sem `prompt()`/`confirm()`), filtros, aviso não
+  bloqueante para grupos com ≤ 1 cena, miniaturas 16:9 com `object-cover` e
+  resolução `idb://`, faixas superiores multi-cor, hover de narração completa e
+  remoção direta clicando em qualquer pílula da cartela.
+- `src/components/StoryboardCard.tsx`: faixa lateral segmentada multi-cor na
+  cartela normal, múltiplas pílulas clicáveis com tooltip das cenas conectadas
+  (abrindo o modo grade diretamente no grupo clicado) e remoção da antiga coluna
+  `Ligar`.
+- `src/App.tsx`, `src/lib/useProjectPersistence.ts` e `server.ts`: grupos salvos por projeto (removido `localStorage`
+  global; `resolveProjectConnectionGroups` distingue projetos legados sem o campo `connectionGroups` — restaurando os 3 padrões — de projetos em que todos os grupos foram excluídos explicitamente como `[]`, recuperando ainda vínculos legados de `storyboard.json` antigos quando houver cenas apontando para IDs), `snapshotContentSignature` inclui os vínculos por cena (`cg: getSceneGroupIds(s)`) garantindo autosave em qualquer alteração de conexão sem falsos positivos em recarregamentos; no Modo Grade, cada seleção, desmarcação ou edição de grupo é aplicada e salva automaticamente em tempo real sobre as cenas ao vivo (preservando renders em segundo plano e registrando 1 único passo de Undo global na primeira mudança da sessão), enquanto **Concluir** (assim como `Esc` sem subpainel aberto e o botão **Modo Grade Ativo**) apenas retorna à apresentação das cartelas maiores, com opção explícita de **Desfazer sessão** quando houver alterações; `regenerate-scene`, **Ollama local**, `chat-edit`, renderização de imagem e cópia de prompt usam `buildGroupContinuityContext`, `deduplicateAssetRefsByMention` e **herança inteligente de `@personagem` por grupo** (`resolveGroupInheritedAssetRefs`, `inspectGroupInstructionMentions` e `sanitizeAssetRefsForHistory`): aplica a mesma condição de continuidade textual (somente grupos compartilhados com ≥ 2 cenas), disponibilizando dinamicamente ficha e fotos de referência (passando por `selectReferences` e compactação WebP `/api/library/generation`) em geração de prompts, renderização, Estúdio AI, chat e **ambos** os botões de cópia (`Copiar prompt` e `Copiar informações completas do prompt`), sempre com prevalência da versão individual da cartela e envio único. Menções sem vínculo, ambíguas, de estilo ou que ultrapassem o limite de 24 elementos são diagnosticadas por um resolvedor unificado (`resolveGroupMentionTarget`, incluindo todas as cenas do grupo — inclusive a própria cena de origem), oferecendo apenas opções de desambiguação verificadas e distintas na grade e bloqueando gerações pagas via `SceneMentionError` (`strict: true`).
+
+Resumo do que muda: `StoryboardScene.connectionGroupIds: string[]` (mantendo
+`connectionGroupId` legado), `ConnectionGroup.instruction` (instrução geral com
+chips `@personagem`, enviada à IA uma única vez e sem duplicar `@chips` já
+presentes na instrução individual da cena), um componente `SceneConnectionGrid.tsx`
+(substituindo o painel vertical) e o enriquecimento do bloco `connectedContext`
+em `server.ts` e `StoryboardCard.tsx`.
+
 *Fim do documento de handover.*

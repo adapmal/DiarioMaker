@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { libraryContract } from "./libraryContract";
+import { deliveryImage, prepareDeliveryImages, pruneOrphanDeliveryFolders, removeDeliveryFolder } from "./libraryDelivery";
 import { mediaPattern, entryMedia, readLibraryMedia, writeLibraryMedia, copyEntryMedia } from "./libraryMedia";
 import type { ArtisticStyle } from "../src/types";
 import { sameLibraryEntry, styleToLibraryEntry, type LibraryEntry, type LibraryKind, type LibraryPreview,
@@ -111,7 +112,9 @@ export class LibraryRepository {
       if (state.entries.some(v => v.entry.id !== entry.id && normalizeName(v.entry) === normalizeName(entry))) throw new LibraryError("Já existe um verbete local com esse nome nesta categoria.", 409);
       const record: LocalLibraryEntry = { entry, localRevision: randomUUID(), ...(existing?.base ? { base: existing.base } : {}) };
       state.entries = [...state.entries.filter(v => v.entry.id !== entry.id), record];
-      await atomicJson(this.file, state); return state;
+      await atomicJson(this.file, state);
+      await prepareDeliveryImages(path.dirname(this.file), entry);
+      return state;
     });
   }
   removeLocal(id: unknown, expectedRevision: unknown) {
@@ -120,7 +123,9 @@ export class LibraryRepository {
       if (!record || record.localRevision !== expectedRevision) throw new LibraryError("O verbete mudou. Recarregue antes de remover.", 409);
       if (id === "caravaggio" || id === "urban_realism") throw new LibraryError("Os estilos padrão não podem ser removidos.");
       state.entries = state.entries.filter(v => v.entry.id !== id);
-      await atomicJson(this.file, state); return state;
+      await atomicJson(this.file, state);
+      await removeDeliveryFolder(path.dirname(this.file), String(id));
+      return state;
     });
   }
   async uploadImage(dataUrl: unknown) {
@@ -130,6 +135,24 @@ export class LibraryRepository {
   async image(relative: string) {
     const { bytes, mime } = await readLibraryMedia(path.dirname(this.file), relative);
     return { dataUrl: `data:${mime};base64,${bytes.toString("base64")}` };
+  }
+  async warmDeliveryImages() {
+    const state = await this.read();
+    const root = path.dirname(this.file);
+    for (const { entry } of state.entries) {
+      await prepareDeliveryImages(root, entry);
+    }
+    await pruneOrphanDeliveryFolders(root, new Set(state.entries.map(v => v.entry.id)));
+  }
+  async delivery(id: string, relative: string) {
+    const entryId = validId(id);
+    const state = await this.read();
+    const record = state.entries.find(v => v.entry.id === entryId);
+    if (!record || !entryMedia(record.entry).some(img => img.path === relative)) {
+      throw new LibraryError("Referência de envio não encontrada para este verbete.", 404);
+    }
+    const bytes = await deliveryImage(path.dirname(this.file), entryId, relative);
+    return { dataUrl: "data:image/webp;base64," + bytes.toString("base64") };
   }
   private async scan(root: string): Promise<Map<string, LibraryRevision[]>> {
     try { if (!(await fs.stat(root)).isDirectory()) throw new Error(); }
@@ -226,6 +249,7 @@ export class LibraryRepository {
         if (guard.preview.direction === "pull") {
           const base = change.global[0];
           await copyEntryMedia(base.entry, state.globalRoot, path.dirname(this.file));
+          await prepareDeliveryImages(path.dirname(this.file), base.entry);
           state.entries = [...state.entries.filter(v => v.entry.id !== change.id), { entry: base.entry, base, localRevision: randomUUID() }];
         } else {
           const record = state.entries.find(v => v.entry.id === change.id)!;

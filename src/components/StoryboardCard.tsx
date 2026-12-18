@@ -13,6 +13,14 @@ import SceneAssetInstructions from "./SceneAssetInstructions";
 import SaveImageToLibrary from "./SaveImageToLibrary";
 import type { LocalLibraryEntry, SceneAssetRef, LibraryState, LibraryImage } from "../lib/libraryTypes";
 import { appendAssetContinuity } from "../lib/sceneAssets";
+import {
+  buildGroupContinuityContext,
+  getSceneGroupIds,
+  resolveGroupInheritedAssetRefs,
+  sanitizeAssetRefsForHistory,
+  type ConnectedSceneLink,
+} from "../lib/sceneConnections";
+import { createGuidelinesSyncSession, decideGuidelinesSyncCommit, setGuidelinesSessionFocus } from "../lib/mentionHistory";
 import { cacheAssetImage, imageDataUrl, prepareSceneAssets, requestAssetRefs } from "../lib/assetImages";
 import { libraryRequest } from "../lib/useLibrary";
 import {
@@ -86,7 +94,13 @@ interface StoryboardCardProps {
   scene: StoryboardScene;
   index: number;
   totalScenes: number;
-  onUpdate: (id: string, fields: Partial<StoryboardScene>) => void;
+  onUpdate: (
+    id: string,
+    fields: Partial<StoryboardScene>,
+    isEventAutosaveTrigger?: boolean,
+    versionMetadata?: { prompt?: string; assetRefsUsed?: SceneAssetRef[]; baseImageUrl?: string },
+    options?: { skipHistory?: boolean }
+  ) => void;
   onSplit: (index: number, splitText1: string, splitText2: string, draftEdits?: SplitDraftEdits) => void;
   onMerge: (index: number, draftEdits?: MergeDraftEdits) => void;
   onRegenerate: (index: number, andGenerateImage?: boolean) => void;
@@ -108,10 +122,9 @@ interface StoryboardCardProps {
   consecutiveNumbering?: boolean;
   onToggleConsecutiveNumbering?: (value: boolean) => void;
   connectionGroups?: ConnectionGroup[];
-  isConnectionMode?: boolean;
-  selectedSceneIdsForConnection?: string[];
-  onToggleSceneSelection?: (sceneId: string) => void;
   connectedScenes?: StoryboardScene[];
+  connectedSceneLinks?: ConnectedSceneLink<StoryboardScene>[];
+  onOpenConnectionForGroup?: (groupId: string, sceneId: string) => void;
   availableModels?: { gemini?: { text?: string[]; image?: string[] }; openai?: { text?: string[]; image?: string[] } };
   ollamaModels?: string[];
   enabledPromptModels?: string[];
@@ -257,10 +270,9 @@ function StoryboardCardComponent({
   consecutiveNumbering = true,
   onToggleConsecutiveNumbering,
   connectionGroups = [],
-  isConnectionMode = false,
-  selectedSceneIdsForConnection = [],
-  onToggleSceneSelection,
   connectedScenes = [],
+  connectedSceneLinks,
+  onOpenConnectionForGroup,
   availableModels = { gemini: { text: [], image: [] }, openai: { text: [], image: [] } },
   ollamaModels = [],
   enabledPromptModels = ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-1.5-pro", "gpt-4o-mini", "gpt-4o"],
@@ -398,10 +410,17 @@ function StoryboardCardComponent({
   // New scene-specific parameters (independent of the manual narration/description/prompt edit session)
   const [localGuidelines, setLocalGuidelines] = useState(scene.generationGuidelines || "");
   const [assetPanelRequest, setAssetPanelRequest] = useState(0);
-  const commitSceneAssets = (text: string, refs: SceneAssetRef[]) => {
-    if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
-    setLocalGuidelines(text); lastSyncedGuidelinesRef.current = text;
-    if (text !== (scene.generationGuidelines || "") || JSON.stringify(refs) !== JSON.stringify(scene.assetRefs || [])) onUpdate(scene.id, { generationGuidelines: text, assetRefs: refs });
+  const guidelinesSyncSessionRef = useRef(createGuidelinesSyncSession(scene.generationGuidelines || "", scene.assetRefs || []));
+  const commitSceneAssets = (text: string, refs: SceneAssetRef[], options?: { skipHistory?: boolean }) => {
+    if (guidelinesSyncTimerRef.current) {
+      clearTimeout(guidelinesSyncTimerRef.current);
+      guidelinesSyncTimerRef.current = undefined;
+    }
+    setLocalGuidelines(text);
+    const decision = decideGuidelinesSyncCommit(guidelinesSyncSessionRef.current, text, refs, options?.skipHistory);
+    if (decision.shouldUpdate) {
+      onUpdate(scene.id, { generationGuidelines: text, assetRefs: refs }, false, undefined, decision.skipHistory ? { skipHistory: true } : undefined);
+    }
   };
   const saveSceneAssetToLibrary = async (ref: SceneAssetRef, suppliedName?: string) => {
     const name = suppliedName || window.prompt("Nome do novo verbete no acervo", `${ref.name} — cena ${scene.sceneNumber || index + 1}`)?.trim();
@@ -421,16 +440,21 @@ function StoryboardCardComponent({
     await onLibrarySaved?.();
     return "Novo verbete salvo no Local e publicado no Global.";
   };
-  const lastSyncedGuidelinesRef = useRef(scene.generationGuidelines || "");
   const guidelinesSyncTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const commitGuidelines = (val: string) => {
+  const commitGuidelines = (val: string, options?: { skipHistory?: boolean }) => {
     if (guidelinesSyncTimerRef.current) {
       clearTimeout(guidelinesSyncTimerRef.current);
       guidelinesSyncTimerRef.current = undefined;
     }
-    if (val === lastSyncedGuidelinesRef.current) return;
-    lastSyncedGuidelinesRef.current = val;
-    onUpdate(scene.id, { generationGuidelines: val });
+    const decision = decideGuidelinesSyncCommit(
+      guidelinesSyncSessionRef.current,
+      val,
+      guidelinesSyncSessionRef.current.lastSyncedRefs,
+      options?.skipHistory
+    );
+    if (decision.shouldUpdate) {
+      onUpdate(scene.id, { generationGuidelines: val }, false, undefined, decision.skipHistory ? { skipHistory: true } : undefined);
+    }
   };
   useEffect(() => () => {
     if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);
@@ -472,8 +496,16 @@ function StoryboardCardComponent({
   React.useEffect(() => {
     const nextGuidelines = scene.generationGuidelines || "";
     setLocalGuidelines(nextGuidelines);
-    lastSyncedGuidelinesRef.current = nextGuidelines;
+    guidelinesSyncSessionRef.current.lastSyncedText = nextGuidelines;
   }, [scene.id, scene.generationGuidelines]);
+
+  React.useEffect(() => {
+    guidelinesSyncSessionRef.current.lastSyncedRefs = scene.assetRefs || [];
+  }, [scene.id, scene.assetRefs]);
+
+  React.useEffect(() => {
+    setGuidelinesSessionFocus(guidelinesSyncSessionRef.current, false);
+  }, [scene.id]);
 
   React.useEffect(() => {
     setLocalSceneStyle(scene.sceneStylePreference || "auto");
@@ -859,6 +891,14 @@ function StoryboardCardComponent({
     try {
       const prepared = await prepareSceneAssets(localGuidelines, scene.assetRefs, libraryEntries);
       commitSceneAssets(prepared.generationGuidelines, prepared.assetRefs);
+      const siblingScenes = connectedSceneLinks ? connectedSceneLinks.map(l => l.scene) : (connectedScenes || []);
+      const inherited = resolveGroupInheritedAssetRefs({
+        scene: { ...scene, assetRefs: prepared.assetRefs },
+        allScenes: siblingScenes,
+        groups: connectionGroups || [],
+        libraryEntries,
+        strict: true,
+      });
       const response = await fetch("/api/storyboard/generate-image", {
         method: "POST",
         headers: { 
@@ -868,7 +908,7 @@ function StoryboardCardComponent({
         },
         body: JSON.stringify({
           prompt: studioPrompt,
-          assetRefs: await requestAssetRefs(prepared.assetRefs, scene.assetReferenceMode !== "text"),
+          assetRefs: await requestAssetRefs(inherited.effectiveAssetRefs, scene.assetReferenceMode !== "text", libraryEntries, scene.visualInstructionImage ? 1 : 0),
           model: selectedModel,
           visualInstructionImage: scene.visualInstructionImage,
           customApiKey
@@ -982,10 +1022,19 @@ function StoryboardCardComponent({
     }
   };
 
-  // Copy prompt to clipboard with temporary feedback status
+  // Copy prompt to clipboard with temporary feedback status (includes active shared-group inherited assets)
   const handleCopyPrompt = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    const promptText = appendAssetContinuity(scene.prompt || localPrompt, scene.assetRefs);
+    const rawPrompt = scene.prompt || localPrompt;
+    if (!rawPrompt || !rawPrompt.trim()) return;
+    const siblingScenes = connectedSceneLinks ? connectedSceneLinks.map(l => l.scene) : (connectedScenes || []);
+    const inherited = resolveGroupInheritedAssetRefs({
+      scene,
+      allScenes: siblingScenes,
+      groups: connectionGroups || [],
+      libraryEntries,
+    });
+    const promptText = appendAssetContinuity(rawPrompt, inherited.effectiveAssetRefs);
     if (!promptText) return;
     navigator.clipboard.writeText(promptText);
     setCopied(true);
@@ -1015,19 +1064,49 @@ You MUST strictly incorporate and prioritize this concept or correction constrai
 
     const toolGuidance = `OPTIMIZATION FOCUS: Format and tailor this prompt for the image generation engine "${scene.promptTargetTool || "Nano Banana"}". Emphasize compatible cues, weight tags, or structures ideal for ${scene.promptTargetTool || "Nano Banana"}.`;
 
-    let connectedContext = "";
-    if (Array.isArray(connectedScenes) && connectedScenes.length > 0) {
-      connectedContext = `\n\nCRITICAL VISUAL CONTINUITY & NARRATIVE CONSISTENCY CONSTRAINTS (SAME GROUP CONTEXT):
-This scene belongs to a group of connected scenes designed to share character designs, lighting setups, location assets, and visual styles to guarantee aesthetic continuity.
-Ensure the clothing style, hair, skin features, props, facial structures, color palette, and location details are aligned with these scenes:
-` + connectedScenes.map((s, i) => {
-        const numPad = s.sceneNumber || String(i + 1).padStart(2, "0");
-        return `- Connected Scene #${numPad}:
-  Narration: "${s.text || ""}"
-  Visual Description: "${s.description || ""}"
-  Image Prompt: "${s.prompt || ""}"`;
-      }).join("\n");
+    const effectiveLinks: ConnectedSceneLink<StoryboardScene>[] = connectedSceneLinks
+      ? connectedSceneLinks
+      : (connectedScenes || []).map(s => ({ scene: s, sharedGroups: [] }));
+    const sharedGroupsForCopy: ConnectionGroup[] = [];
+    const seenCopyGroups = new Set<string>();
+    for (const link of effectiveLinks) {
+      for (const g of link.sharedGroups) {
+        if (!seenCopyGroups.has(g.id)) {
+          seenCopyGroups.add(g.id);
+          sharedGroupsForCopy.push(g);
+        }
+      }
     }
+    const copySiblingScenes = effectiveLinks.map(link => link.scene);
+    const inheritedForCopy = resolveGroupInheritedAssetRefs({
+      scene,
+      allScenes: copySiblingScenes,
+      groups: connectionGroups || [],
+      libraryEntries,
+    });
+    const connectedContext = buildGroupContinuityContext({
+      connectedScenes: effectiveLinks.map((link, i) => ({
+        sceneNumber: link.scene.sceneNumber || String(i + 1).padStart(2, "0"),
+        text: link.scene.text,
+        description: link.scene.description,
+        prompt: link.scene.prompt,
+        sharedGroups: link.sharedGroups.map(g => ({
+          id: g.id,
+          name: g.name,
+          instruction: g.instruction,
+          description: g.description,
+        })),
+      })),
+      connectedGroups: sharedGroupsForCopy.map(g => ({
+        id: g.id,
+        name: g.name,
+        instruction: g.instruction,
+        description: g.description,
+      })),
+      individualGuidelines: scene.generationGuidelines,
+      assetRefs: inheritedForCopy.effectiveAssetRefs,
+      supersededMentions: inheritedForCopy.supersededGroupMentions,
+    });
 
     const systemInstruction = `You are a professional Art Director specializing in religious, contemplative, and human-centric daily meditations.
 Your task is to analyze user-provided narrative scripts, segment them into chronological, pacing-appropriate storyboard scenes, and design precise visual descriptions and image prompts for each.
@@ -1053,7 +1132,7 @@ Current Visual Description (to improve/change): "${scene.description || ""}"
 Current Image Prompt (to improve/change): "${scene.prompt || ""}"
 Styling Directive: ${styleGuidance}
 ${directionPrompt}
-${toolGuidance}${connectedContext}\n${appendAssetContinuity("", scene.assetRefs)}`;
+${toolGuidance}${connectedContext}\n${appendAssetContinuity("", inheritedForCopy.effectiveAssetRefs)}`;
 
     const textToCopy = `=== INSTRUÇÃO DO SISTEMA (SYSTEM INSTRUCTION) ===
 ${systemInstruction}
@@ -1139,15 +1218,34 @@ ${userPromptText}`;
       visualInstructionImage: undefined
     });
 
-    // Gather other scenes in the same connection group for aesthetic/visual continuity
-    const otherConnectedScenes = (connectedScenes || []).map((s, i) => ({
-      sceneNumber: s.sceneNumber || String(i + 1).padStart(2, "0"),
-      text: s.text,
-      description: s.description,
-      prompt: s.prompt,
-      generatedImageUrl: s.generatedImageUrl,
-      visualInstructionImage: s.visualInstructionImage,
+    // Gather other scenes sharing >= 1 connection group (deduplicated) + shared group instructions
+    const effectiveChatLinks: ConnectedSceneLink<StoryboardScene>[] = connectedSceneLinks
+      ? connectedSceneLinks
+      : (connectedScenes || []).map(s => ({ scene: s, sharedGroups: [] }));
+    const otherConnectedScenes = effectiveChatLinks.map((link, i) => ({
+      sceneNumber: link.scene.sceneNumber || String(i + 1).padStart(2, "0"),
+      text: link.scene.text,
+      description: link.scene.description,
+      prompt: link.scene.prompt,
+      generatedImageUrl: link.scene.generatedImageUrl,
+      visualInstructionImage: link.scene.visualInstructionImage,
+      sharedGroups: link.sharedGroups.map(g => ({
+        id: g.id,
+        name: g.name,
+        instruction: g.instruction,
+        description: g.description,
+      })),
     }));
+    const sharedChatGroups: Array<{ id: string; name: string; instruction?: string; description?: string }> = [];
+    const seenChatGroupIds = new Set<string>();
+    for (const link of effectiveChatLinks) {
+      for (const g of link.sharedGroups) {
+        if (!seenChatGroupIds.has(g.id)) {
+          seenChatGroupIds.add(g.id);
+          sharedChatGroups.push({ id: g.id, name: g.name, instruction: g.instruction, description: g.description });
+        }
+      }
+    }
 
     // Always honor the current text in the card's prompt and description box (including manual edits)
     const actualCurrentPrompt = (localPrompt && localPrompt.trim()) 
@@ -1167,6 +1265,17 @@ ${userPromptText}`;
     try {
       const prepared = await prepareSceneAssets(localGuidelines, scene.assetRefs, libraryEntries);
       commitSceneAssets(prepared.generationGuidelines, prepared.assetRefs);
+      const chatSiblingScenes = effectiveChatLinks.map(link => link.scene);
+      const inheritedChatAssets = resolveGroupInheritedAssetRefs({
+        scene: { ...scene, assetRefs: prepared.assetRefs },
+        allScenes: chatSiblingScenes,
+        groups: connectionGroups || [],
+        libraryEntries,
+        strict: true,
+      });
+      const effectiveChatAssetRefs = inheritedChatAssets.effectiveAssetRefs;
+      const historyChatAssetRefs = sanitizeAssetRefsForHistory(effectiveChatAssetRefs, prepared.assetRefs);
+      const chatSupersededMentions = Object.fromEntries(inheritedChatAssets.supersededGroupMentions);
       const chatRouting = resolvePromptModelRouting({
         scenePromptModel: selectedPromptModel,
         useOpenAiForPrompts,
@@ -1188,7 +1297,7 @@ ${userPromptText}`;
         },
         body: JSON.stringify({
           sceneText: scene.text,
-          assetRefs: await requestAssetRefs(prepared.assetRefs, false),
+          assetRefs: await requestAssetRefs(effectiveChatAssetRefs, false),
           chatHistory: currentHistory.slice(0, -1),
           userMessage: userMsgText,
           currentDescription: actualCurrentDescription,
@@ -1198,6 +1307,9 @@ ${userPromptText}`;
           currentImageUrl: latestChatImageUrl,
           customApiKey,
           connectedScenes: otherConnectedScenes,
+          connectedGroups: sharedChatGroups,
+          supersededGroupMentions: chatSupersededMentions,
+          generationGuidelines: localGuidelines,
           model: isUsingOpenAi ? `openai:${chatRouting.model}` : chatRouting.model
         })
       });
@@ -1230,7 +1342,7 @@ ${userPromptText}`;
             prompt: editResult.newPrompt,
             model: selectedChatModel,
             visualInstructionImage: chatVisualInstructionImage || scene.visualInstructionImage,
-            assetRefs: await requestAssetRefs(prepared.assetRefs, scene.assetReferenceMode !== "text"),
+            assetRefs: await requestAssetRefs(effectiveChatAssetRefs, scene.assetReferenceMode !== "text", libraryEntries, (chatVisualInstructionImage || scene.visualInstructionImage) ? 1 : 0),
             customApiKey
           })
         });
@@ -1269,12 +1381,12 @@ ${userPromptText}`;
       const finalHistory = [...currentHistory, assistantMsg];
 
       const newVersion = imgResult?.imageUrl ? {
-        assetRefsUsed: structuredClone(prepared.assetRefs),
+        assetRefsUsed: structuredClone(historyChatAssetRefs),
         id: `version-${Date.now()}`,
         url: imgResult.imageUrl,
         model: selectedChatModel,
         timestamp: new Date().toLocaleTimeString(),
-        prompt: imgResult.metadata?.promptUsed || appendAssetContinuity(editResult.newPrompt, prepared.assetRefs),
+        prompt: imgResult.metadata?.promptUsed || appendAssetContinuity(editResult.newPrompt, effectiveChatAssetRefs),
         description: editResult.newDescription,
         engineName: "Estúdio AI Conversacional",
         chatHistory: finalHistory
@@ -1555,31 +1667,31 @@ ${userPromptText}`;
                          (activeStyle === "auto" && (scene.prompt.toLowerCase().includes("realism") || scene.prompt.toLowerCase().includes("brazil"))) ||
                          (!scene.sceneStylePreference && stylePreference === "urban_realism");
 
-  const activeGroup = connectionGroups?.find(g => g.id === scene.connectionGroupId);
+  const sceneGroupIds = getSceneGroupIds(scene, connectionGroups);
+  const sceneGroups = sceneGroupIds
+    .map(id => connectionGroups?.find(g => g.id === id))
+    .filter((g): g is ConnectionGroup => Boolean(g));
+  const connectedNumsByGroup = (groupId: string) =>
+    (connectedSceneLinks || [])
+      .filter(link => link.sharedGroups.some(sg => sg.id === groupId))
+      .map(link => link.scene.sceneNumber || "?");
 
   return (
     <>
       <div 
         id={`storyboard-card-${scene.id}`}
         className="bg-[#1a1a1a] border border-[#333] rounded overflow-hidden transition-all duration-300 hover:border-[#D4AF37]/35 relative flex flex-col md:flex-row group"
-        style={activeGroup ? { borderLeft: `6px solid ${activeGroup.color || "#D4AF37"}` } : {}}
       >
-        {isConnectionMode && (
-          <div 
-            onClick={() => onToggleSceneSelection && onToggleSceneSelection(scene.id)}
-            className="bg-black/90 border-r border-[#333] flex flex-col items-center justify-center p-4 cursor-pointer hover:bg-zinc-900 transition-all shrink-0 w-full md:w-16 min-h-[60px]"
-            title="Selecionar cena para conectar"
+        {/* Multi-color segmented vertical connection strip */}
+        {sceneGroups.length > 0 && (
+          <div
+            className="w-full h-[6px] md:h-auto md:w-[6px] flex md:flex-col shrink-0 bg-[#111]"
+            data-card-connection-strip={scene.id}
+            aria-hidden="true"
           >
-            <span className="text-[8px] text-zinc-500 uppercase tracking-widest font-mono mb-1.5 font-bold">Ligar</span>
-            <div className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-all ${
-              selectedSceneIdsForConnection.includes(scene.id)
-                ? "border-[#D4AF37] bg-[#D4AF37]/20"
-                : "border-zinc-700 hover:border-zinc-500"
-            }`}>
-              {selectedSceneIdsForConnection.includes(scene.id) && (
-                <div className="w-3 h-3 rounded-full bg-[#D4AF37]" />
-              )}
-            </div>
+            {sceneGroups.map(g => (
+              <div key={g.id} className="flex-1 min-h-[6px]" style={{ backgroundColor: g.color || "#D4AF37" }} />
+            ))}
           </div>
         )}
         {/* Side Action Bar / Drag and Move handles */}
@@ -1859,19 +1971,29 @@ ${userPromptText}`;
                     ⚠ Modificado
                   </span>
                 )}
-                {activeGroup && (
-                  <span 
-                    className="text-[9px] font-mono py-0.5 px-2 rounded uppercase tracking-wider flex items-center gap-1 border font-bold animate-fadeIn shrink-0 truncate"
-                    style={{ 
-                      backgroundColor: `${activeGroup.color}15`, 
-                      color: activeGroup.color, 
-                      borderColor: `${activeGroup.color}45` 
-                    }}
-                    title={`Conectado ao grupo: ${activeGroup.name}`}
-                  >
-                    <Link size={8} className="shrink-0" /> {activeGroup.name}
-                  </span>
-                )}
+                {sceneGroups.map(group => {
+                  const otherNums = connectedNumsByGroup(group.id);
+                  const tooltipText = otherNums.length
+                    ? `${group.name} · Conectada às cenas ${otherNums.join(", ")} (clique para abrir no Modo Grade)`
+                    : `${group.name} · Apenas esta cena por enquanto (clique para abrir no Modo Grade)`;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => onOpenConnectionForGroup?.(group.id, scene.id)}
+                      className="text-[9px] font-mono py-0.5 px-2 rounded-full uppercase tracking-wider inline-flex items-center gap-1.5 border font-bold animate-fadeIn shrink-0 truncate hover:brightness-125 transition-all cursor-pointer"
+                      style={{
+                        backgroundColor: `${group.color}18`,
+                        color: group.color,
+                        borderColor: `${group.color}55`,
+                      }}
+                      title={tooltipText}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: group.color }} />
+                      <span>{group.name}</span>
+                    </button>
+                  );
+                })}
                 {matchedStyle && (
                   <span 
                     className="text-[9px] font-mono py-0.5 px-2 rounded uppercase tracking-wider flex items-center gap-1 border font-bold bg-[#D4AF37]/15 text-[#D4AF37] border-[#D4AF37]/35 animate-fadeIn shrink-0 truncate"
@@ -2439,11 +2561,12 @@ ${userPromptText}`;
               )}
 
               <div className="flex gap-2 items-stretch">
-                <SceneAssetInstructions value={localGuidelines} sceneText={scene.text}
+                <SceneAssetInstructions sceneId={scene.id} value={localGuidelines} sceneText={scene.text}
                   openRequest={assetPanelRequest}
                   contextText={`${scene.globalGenerationGuidelines || ""}\n${scene.prompt || ""}`}
                   refs={scene.assetRefs || []} entries={libraryEntries} mode={scene.assetReferenceMode || "images"}
                   onMode={mode => onUpdate(scene.id, { assetReferenceMode: mode })}
+                  onFocusChange={isFocused => setGuidelinesSessionFocus(guidelinesSyncSessionRef.current, isFocused)}
                   onChange={val => {
                     setLocalGuidelines(val);
                     if (guidelinesSyncTimerRef.current) clearTimeout(guidelinesSyncTimerRef.current);

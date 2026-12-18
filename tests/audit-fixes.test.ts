@@ -440,7 +440,7 @@ test("empty scenes panel preserves per-cell guidelines, adds image style selecto
   assert.match(sourceApp, /applyDirectivesOnRender:\s*true/);
   assert.match(sourceApp, /effectiveImagePrompt = buildBatchImageRenderPrompt\(/);
   assert.match(sourceApp, /prompt:\s*effectiveImagePrompt,/);
-  assert.match(sourceApp, /prompt: data\.metadata\?\.promptUsed \|\| appendAssetContinuity\(effectiveImagePrompt, renderAssetRefs\), assetRefsUsed: renderAssetRefs/);
+  assert.match(sourceApp, /prompt: data\.metadata\?\.promptUsed \|\| appendAssetContinuity\(effectiveImagePrompt, renderAssetRefs\), assetRefsUsed: historyRenderAssetRefs/);
   const renderCatchStart = sourceApp.indexOf("console.error(`Render fail for ${nextToRender.id}:`");
   const renderCatchEnd = sourceApp.indexOf("} finally {", renderCatchStart);
   assert.ok(renderCatchStart > 0 && renderCatchEnd > renderCatchStart);
@@ -462,7 +462,8 @@ test("empty scenes panel preserves per-cell guidelines, adds image style selecto
   assert.match(sourceServer, /const chatRouting = resolvePromptModelRouting\(/);
 
   // StoryboardCard deduplicates guidelines sync and App.tsx guards Undo history against unchanged field values (while tracking undefined removals)
-  assert.match(sourceCard, /lastSyncedGuidelinesRef/);
+  assert.match(sourceCard, /guidelinesSyncSessionRef/);
+  assert.match(sourceCard, /decideGuidelinesSyncCommit\(/);
   assert.match(sourceCard, /commitGuidelines\(/);
   assert.match(sourceApp, /if \(!isEventAutosaveTrigger && !hasFieldChange\)/);
   assert.match(sourceApp, /hasOwn\("globalGenerationGuidelines"\) && \(fields\.globalGenerationGuidelines \?\? ""\) !== \(scene\.globalGenerationGuidelines \?\? ""\)/);
@@ -474,6 +475,7 @@ test("regenerate-scene route honors explicit Gemini model even when x-use-openai
   const { resolvePromptModelRouting } = await import("../src/lib/batchGenerationUtils");
   const { readSceneAssetRefs } = await import("../server/sceneAssets");
   const { assetContinuityBlock, appendAssetContinuity } = await import("../src/lib/sceneAssets");
+  const { buildGroupContinuityContext, deduplicateAssetRefsByMention } = await import("../src/lib/sceneConnections");
 
   const source = fs.readFileSync(path.resolve("server.ts"), "utf8");
   const start = source.indexOf('app.post("/api/storyboard/regenerate-scene"');
@@ -487,7 +489,7 @@ test("regenerate-scene route honors explicit Gemini model even when x-use-openai
 
   const context = {
     app: { post: (_: any, fn: any) => (handler = fn) },
-    resolvePromptModelRouting, readSceneAssetRefs, assetContinuityBlock, appendAssetContinuity,
+    resolvePromptModelRouting, readSceneAssetRefs, assetContinuityBlock, appendAssetContinuity, buildGroupContinuityContext, deduplicateAssetRefsByMention,
     loadUserConfig: () => config,
     SYSTEM_INSTRUCTION: "SYS",
     Type: { OBJECT: "OBJECT", STRING: "STRING" },

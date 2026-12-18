@@ -10,7 +10,7 @@ export function AssetThumbnail({ image, className = "h-16 w-20 object-contain" }
     ("path" in image ? libraryImageData(image) : imageDataUrl(image.url)).then(v => { if (active) setUrl(v); }).catch(() => { if (active) setError(true); });
     return () => { active = false; };
   }, ["path" in image ? image.path : image.url]);
-  return error ? <span className="text-amber-300 text-[10px]">Referência indisponível</span> : url ? <img alt={image.name || "Referência"} src={url} className={className} /> : <span className="text-[10px]">Carregando…</span>;
+  return error ? <span className="text-amber-300 text-[10px]">Referência indisponível</span> : url ? <img alt={image.name || "Referência"} src={url} className={className} loading="lazy" decoding="async" /> : <span className="text-[10px]">Carregando…</span>;
 }
 export default function AssetReferenceImages({ images, storage, onChange, onBusy, disabled = false }: {
   images: (LibraryImage | SceneReferenceImage)[]; storage: "library" | "scene";

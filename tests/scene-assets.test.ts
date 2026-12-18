@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { assetContinuityBlock, appendAssetContinuity, assetRefFromEntry, assetReferenceManifest, findMentionOptions, libraryImageRefs, mentionTokens, mergeAssetBindings, removeAssetMention, suggestSceneAssets, unresolvedMentions } from "../src/lib/sceneAssets";
+import { applySelectedAsset, assetContinuityBlock, appendAssetContinuity, assetRefFromEntry, assetReferenceManifest, canChooseAssetVersion, findMentionOptions, libraryImageRefs, mentionTokens, mergeAssetBindings, removeAssetMention, suggestSceneAssets, unresolvedMentions } from "../src/lib/sceneAssets";
+import { createGuidelinesSyncSession, createMentionHistory, decideGuidelinesSyncCommit, recordMentionHistory, redoMentionHistory, setGuidelinesSessionFocus, undoMentionHistory } from "../src/lib/mentionHistory";
+import { attachAssetVersionMenuListeners, handleVersionMenuKeyDown, type VersionMenuDomNode } from "../src/components/AssetVersionMenu";
 import type { LocalLibraryEntry, SceneAssetRef } from "../src/lib/libraryTypes";
 import { readSceneAssetRefs } from "../server/sceneAssets";
 import { LibraryRepository } from "../server/libraryRepository";
@@ -215,4 +217,424 @@ test("project documents keep nested reference snapshots, overrides and image-his
   const signature = snapshotContentSignature(loaded.data);
   scene.assetRefs[0].overrides.instructions = "Outra roupa";
   assert.notEqual(snapshotContentSignature(loaded.data), signature);
+});
+
+test("mentionHistory groups continuous typing, preserves cursor/selection on undo/redo and keeps mentions discrete", () => {
+  const initial = createMentionHistory("Cena final", [], { start: 4, end: 4 });
+  let state = initial;
+  const typed = " noturna";
+  let text = "Cena final";
+  let pos = 4;
+  for (let i = 0; i < typed.length; i++) {
+    const ch = typed[i];
+    const nextText = text.slice(0, pos) + ch + text.slice(pos);
+    state = recordMentionHistory(state, {
+      value: nextText,
+      refs: [],
+      beforeSelection: { start: pos, end: pos },
+      afterSelection: { start: pos + 1, end: pos + 1 },
+      now: 1000 + i * 60,
+    });
+    text = nextText;
+    pos += 1;
+  }
+  assert.equal(state.past.length, 2, "rapid contiguous typing collapses into one undo step");
+  assert.equal(state.past[1].value, "Cena noturna final");
+
+  // Long typing (> 100 chars) in one burst still keeps initial state intact.
+  const longStart = state;
+  for (let i = 0; i < 110; i++) {
+    const nextText = text.slice(0, pos) + "a" + text.slice(pos);
+    state = recordMentionHistory(state, {
+      value: nextText,
+      refs: [],
+      beforeSelection: { start: pos, end: pos },
+      afterSelection: { start: pos + 1, end: pos + 1 },
+      now: 1500 + i * 20,
+    });
+    text = nextText;
+    pos += 1;
+  }
+  assert.equal(state.past.length, longStart.past.length);
+  const undoneLong = undoMentionHistory(state)!;
+  assert.equal(undoneLong.entry.value, "Cena final");
+  assert.deepEqual(undoneLong.entry.selection, { start: 4, end: 4 }, "cursor returns to edit site, not end of text");
+
+  // Redo restores the typed burst and exact caret position after the edit.
+  const redone = redoMentionHistory(undoneLong.state)!;
+  assert.equal(redone.entry.value, text);
+  assert.deepEqual(redone.entry.selection, { start: pos, end: pos });
+
+  // Pause >= 750ms or adding a ref creates a separate discrete step.
+  const addedRef = ref();
+  const withMention = recordMentionHistory(undoneLong.state, {
+    value: `Cena @${addedRef.mention} final`,
+    refs: [addedRef],
+    beforeSelection: { start: 4, end: 4 },
+    afterSelection: { start: 4 + addedRef.mention.length + 2, end: 4 + addedRef.mention.length + 2 },
+    kind: "discrete",
+    now: 5000,
+  });
+  assert.equal(withMention.past.length, 2);
+  const undoMention = undoMentionHistory(withMention)!;
+  assert.equal(undoMention.entry.value, "Cena final");
+  assert.deepEqual(undoMention.entry.refs, []);
+  assert.deepEqual(undoMention.entry.selection, { start: 4, end: 4 });
+});
+
+test("applySelectedAsset re-validates @query bounds, mention uniqueness and 24-item cap against live scene state", () => {
+  const source = record();
+  const snap = assetRefFromEntry(source, "jovem");
+
+  // Normal in-place replacement avoids double spaces and places cursor right after the space.
+  const normal = applySelectedAsset("Olhar @jos no campo", [], snap, {
+    replaceQuery: true, queryStart: 6, queryEnd: 10, expectedToken: "@jos",
+  });
+  assert.equal(normal.text, `Olhar @${snap.mention} no campo`);
+  assert.equal(normal.cursor, 6 + snap.mention.length + 2);
+  assert.equal(normal.refs.length, 1);
+
+  // If external update modified text while snapshotAsset awaited, never slice mid-word: append safely instead.
+  const concurrentText = applySelectedAsset("Texto alterado externamente", [], snap, {
+    replaceQuery: true, queryStart: 6, queryEnd: 10, expectedToken: "@jos",
+  });
+  assert.equal(concurrentText.text, `Texto alterado externamente @${snap.mention} `);
+  assert.equal(concurrentText.refs.length, 1);
+
+  // Boundary check: if external update extended "@jos" into "@jose" or "@jos_2", never slice prefix leaving stray suffix ("e" / "_2").
+  const extendedRight = applySelectedAsset("Olhar @jose", [], snap, {
+    replaceQuery: true, queryStart: 6, queryEnd: 10, expectedToken: "@jos",
+  });
+  assert.equal(extendedRight.text, `Olhar @jose @${snap.mention} `);
+  assert.ok(!extendedRight.text.includes(`@${snap.mention} e`), "must not leave trailing 'e' from @jose");
+
+  const extendedUnderscore = applySelectedAsset("Olhar @jos_2", [], snap, {
+    replaceQuery: true, queryStart: 6, queryEnd: 10, expectedToken: "@jos",
+  });
+  assert.equal(extendedUnderscore.text, `Olhar @jos_2 @${snap.mention} `);
+
+  // Boundary check on the left: "a@jos" or "@@jos" must not be replaced in place.
+  const gluedLeft = applySelectedAsset("email a@jos fim", [], snap, {
+    replaceQuery: true, queryStart: 7, queryEnd: 11, expectedToken: "@jos",
+  });
+  assert.equal(gluedLeft.text, `email a@jos fim @${snap.mention} `);
+
+  const escapedLeft = applySelectedAsset("@@jos fim", [], snap, {
+    replaceQuery: true, queryStart: 1, queryEnd: 5, expectedToken: "@jos",
+  });
+  assert.equal(escapedLeft.text, `@@jos fim @${snap.mention} `);
+
+  // Valid non-word punctuation boundaries still replace cleanly in place.
+  const punctuated = applySelectedAsset("Olhar (@jos), fim", [], snap, {
+    replaceQuery: true, queryStart: 7, queryEnd: 11, expectedToken: "@jos",
+  });
+  assert.equal(punctuated.text, `Olhar (@${snap.mention} ), fim`);
+
+  // If concurrent update added the same mention slug, deduplicate against live refs.
+  const existing = assetRefFromEntry(source, "jovem");
+  const concurrentMention = applySelectedAsset(`@${existing.mention} caminha`, [existing], snap);
+  assert.equal(concurrentMention.refs.length, 2);
+  assert.notEqual(concurrentMention.refs[1].mention, existing.mention);
+  assert.equal(concurrentMention.refs[1].mention, `${existing.mention}_2`);
+
+  // If concurrent update already reached 24 elements, reject cleanly after await.
+  const fullRefs = Array.from({ length: 24 }, (_, idx) => ({ ...assetRefFromEntry(source, "jovem"), id: `r-${idx}`, mention: `item_${idx}` }));
+  const fullText = fullRefs.map(r => `@${r.mention}`).join(" ");
+  assert.throws(() => applySelectedAsset(fullText, fullRefs, snap), /24 elementos/);
+});
+
+test("mentionHistory does not merge typing immediately after Undo or Redo into the restored operation", () => {
+  let state = createMentionHistory("", [], { start: 0, end: 0 });
+  // Reproduce: type 'a' -> delete -> undo -> rapidly type 'b' -> undo => MUST return to 'a', NOT ''!
+  state = recordMentionHistory(state, { value: "a", refs: [], beforeSelection: { start: 0, end: 0 }, afterSelection: { start: 1, end: 1 }, now: 1000 });
+  state = recordMentionHistory(state, { value: "", refs: [], beforeSelection: { start: 1, end: 1 }, afterSelection: { start: 0, end: 0 }, now: 1100 });
+  const afterUndo = undoMentionHistory(state)!;
+  assert.equal(afterUndo.entry.value, "a");
+
+  state = recordMentionHistory(afterUndo.state, { value: "ab", refs: [], beforeSelection: { start: 1, end: 1 }, afterSelection: { start: 2, end: 2 }, now: 1200 });
+  // Continuing to type 'c' rapidly after 'b' still coalesces into the new 'bc' operation.
+  state = recordMentionHistory(state, { value: "abc", refs: [], beforeSelection: { start: 2, end: 2 }, afterSelection: { start: 3, end: 3 }, now: 1260 });
+  const undoAfterType = undoMentionHistory(state)!;
+  assert.equal(undoAfterType.entry.value, "a", "Undo after typing post-Undo must stop at 'a', not wipe it to ''");
+  assert.deepEqual(undoAfterType.entry.selection, { start: 1, end: 1 });
+
+  // Typing immediately after Redo also starts a separate operation instead of mutating the redone step.
+  const redone = redoMentionHistory(undoAfterType.state)!;
+  assert.equal(redone.entry.value, "abc");
+  const afterRedoType = recordMentionHistory(redone.state, { value: "abcd", refs: [], beforeSelection: { start: 3, end: 3 }, afterSelection: { start: 4, end: 4 }, now: 1320 });
+  const undoPostRedo = undoMentionHistory(afterRedoType)!;
+  assert.equal(undoPostRedo.entry.value, "abc");
+  assert.deepEqual(undoPostRedo.entry.selection, { start: 3, end: 3 });
+});
+
+test("integration: local MentionEditor Undo/Redo and 12-slot global history stay coordinated across fast and multi-pause edits", () => {
+  // Faithful harness of App.tsx global history (cap 12) + StoryboardCard GuidelinesSyncSession + MentionHistory.
+  const createHarness = (initialText: string, initialGlobalUndo: string[] = [], initialGlobalRedo: string[] = []) => {
+    let appText = initialText;
+    let appRefs: SceneAssetRef[] = [];
+    let globalUndo = [...initialGlobalUndo];
+    let globalRedo = [...initialGlobalRedo];
+    let updateCalls = 0;
+
+    const session = createGuidelinesSyncSession(appText, appRefs);
+    let local = createMentionHistory(appText, appRefs, { start: appText.length, end: appText.length });
+    let draftText = appText;
+    let draftRefs = appRefs;
+
+    const appUpdate = (nextText: string, nextRefs: SceneAssetRef[], options?: { skipHistory?: boolean }) => {
+      updateCalls++;
+      if (!options?.skipHistory) {
+        globalUndo = [...globalUndo.slice(-11), appText];
+        globalRedo = [];
+      }
+      appText = nextText;
+      appRefs = nextRefs;
+    };
+
+    const commit = (text: string, refs: SceneAssetRef[], options?: { skipHistory?: boolean }) => {
+      draftText = text;
+      draftRefs = refs;
+      const decision = decideGuidelinesSyncCommit(session, text, refs, options?.skipHistory);
+      if (decision.shouldUpdate) {
+        appUpdate(text, refs, decision.skipHistory ? { skipHistory: true } : undefined);
+      }
+    };
+
+    return {
+      focus: () => setGuidelinesSessionFocus(session, true),
+      blur: () => { commit(draftText, draftRefs); setGuidelinesSessionFocus(session, false); },
+      typeLocal: (append: string, now: number) => {
+        const start = draftText.length;
+        draftText += append;
+        local = recordMentionHistory(local, {
+          value: draftText,
+          refs: draftRefs,
+          beforeSelection: { start, end: start },
+          afterSelection: { start: draftText.length, end: draftText.length },
+          now,
+        });
+      },
+      fireDebounce500ms: () => commit(draftText, draftRefs),
+      localUndo: () => {
+        const step = undoMentionHistory(local);
+        if (!step) return;
+        local = step.state;
+        commit(step.entry.value, step.entry.refs, { skipHistory: true });
+      },
+      localRedo: () => {
+        const step = redoMentionHistory(local);
+        if (!step) return;
+        local = step.state;
+        commit(step.entry.value, step.entry.refs, { skipHistory: true });
+      },
+      globalUndo: () => {
+        if (!globalUndo.length) return;
+        const previous = globalUndo[globalUndo.length - 1];
+        globalRedo = [...globalRedo.slice(-11), appText];
+        globalUndo = globalUndo.slice(0, -1);
+        appText = previous;
+        session.lastSyncedText = previous;
+        draftText = previous;
+        local = createMentionHistory(previous, appRefs);
+      },
+      state: () => ({ appText, draftText, globalUndo: [...globalUndo], globalRedo: [...globalRedo], updateCalls }),
+    };
+  };
+
+  // Case 1 (Bug #1 regression): Start 'A' -> type 'B' (<500ms) -> local Undo -> local Redo -> blur.
+  // Result 'AB' MUST have a global Undo entry so Global Undo can revert it back to 'A'.
+  const fastRedo = createHarness("A", ["S0"], ["R0"]);
+  fastRedo.focus();
+  fastRedo.typeLocal("B", 1000);
+  fastRedo.localUndo();
+  assert.equal(fastRedo.state().updateCalls, 0, "undoing before 500ms debounce touches neither App nor global Redo");
+  assert.deepEqual(fastRedo.state().globalRedo, ["R0"]);
+  fastRedo.localRedo();
+  fastRedo.blur();
+  assert.equal(fastRedo.state().appText, "AB");
+  assert.deepEqual(fastRedo.state().globalUndo, ["S0", "A"]);
+  fastRedo.globalUndo();
+  assert.equal(fastRedo.state().appText, "A", "Global Undo must revert fast Undo->Redo edit back to 'A'");
+
+  // Case 2: Fast type (<500ms) -> local Undo -> blur (no Redo) must leave global Undo & Redo untouched.
+  const fastCancel = createHarness("A", ["S0"], ["R0"]);
+  fastCancel.focus();
+  fastCancel.typeLocal("B", 1000);
+  fastCancel.localUndo();
+  fastCancel.blur();
+  assert.equal(fastCancel.state().appText, "A");
+  assert.equal(fastCancel.state().updateCalls, 0);
+  assert.deepEqual(fastCancel.state().globalUndo, ["S0"]);
+  assert.deepEqual(fastCancel.state().globalRedo, ["R0"]);
+
+  // Case 3: Multiple pauses (>500ms) and 15 repeated local Undo/Redos consume at most ONE global Undo slot.
+  const longSession = createHarness("A", ["S0"]);
+  longSession.focus();
+  longSession.typeLocal("B", 1000);
+  longSession.fireDebounce500ms();
+  longSession.typeLocal("C", 2500);
+  longSession.fireDebounce500ms();
+  for (let i = 0; i < 15; i++) {
+    longSession.localUndo();
+    longSession.localRedo();
+  }
+  longSession.blur();
+  assert.equal(longSession.state().appText, "ABC");
+  assert.deepEqual(longSession.state().globalUndo, ["S0", "A"], "focus session must consume only 1 of the 12 global Undo slots");
+});
+
+test("AssetVersionMenu real listeners: external scroll closes, internal scroll keeps open, Esc closes before parent modal and works on empty menus", () => {
+  type ListenerRecord = { type: string; fn: (e: Event) => void; capture: boolean };
+  const makeDomTarget = () => {
+    const listeners: ListenerRecord[] = [];
+    return {
+      listeners,
+      addEventListener(type: string, fn: any, options?: boolean | AddEventListenerOptions) {
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        listeners.push({ type, fn, capture });
+      },
+      removeEventListener(type: string, fn: any, options?: boolean | AddEventListenerOptions) {
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        const idx = listeners.findIndex(l => l.type === type && l.fn === fn && l.capture === capture);
+        if (idx >= 0) listeners.splice(idx, 1);
+      },
+    };
+  };
+
+  // Enforces real DOM phase order: capture on ancestor -> target/modal -> bubble on ancestor.
+  const dispatchTree = (
+    ancestor: ReturnType<typeof makeDomTarget>,
+    event: { type: string; target?: unknown; key?: string; prevented?: boolean; stopped?: boolean; stoppedImmediate?: boolean; preventDefault(): void; stopPropagation(): void; stopImmediatePropagation(): void },
+    modalHandler?: (e: any) => void
+  ) => {
+    for (const l of [...ancestor.listeners].filter(item => item.type === event.type && item.capture)) {
+      if (event.stoppedImmediate) break;
+      l.fn(event as unknown as Event);
+    }
+    if (!event.stopped && modalHandler) modalHandler(event);
+    if (!event.stopped) {
+      for (const l of [...ancestor.listeners].filter(item => item.type === event.type && !item.capture)) {
+        if (event.stoppedImmediate) break;
+        l.fn(event as unknown as Event);
+      }
+    }
+  };
+  const makeEvent = <T extends Record<string, unknown> = {}>(type: string, extra?: T) => ({
+    type,
+    ...(extra as T),
+    prevented: false,
+    stopped: false,
+    stoppedImmediate: false,
+    preventDefault() { this.prevented = true; },
+    stopPropagation() { this.stopped = true; },
+    stopImmediatePropagation() { this.stopped = true; this.stoppedImmediate = true; },
+  });
+
+  const doc = makeDomTarget();
+  const win = makeDomTarget();
+  let focusedNode: unknown = null;
+  let closeCount = 0;
+
+  const anchorNode: VersionMenuDomNode = {
+    contains: target => target === anchorNode,
+    focus: () => { focusedNode = anchorNode; },
+  };
+  const btn1: VersionMenuDomNode = { contains: t => t === btn1, focus: () => { focusedNode = btn1; } };
+  const btn2: VersionMenuDomNode = { contains: t => t === btn2, focus: () => { focusedNode = btn2; } };
+  const btn3: VersionMenuDomNode = { contains: t => t === btn3, focus: () => { focusedNode = btn3; } };
+  const externalScrollBox = {};
+  const outsideElement = {};
+
+  const menuWithButtons: VersionMenuDomNode = {
+    contains: target => target === menuWithButtons || target === btn1 || target === btn2 || target === btn3,
+    focus: () => { focusedNode = menuWithButtons; },
+    querySelector: (<T = unknown>(selector: string) => (selector === "button" ? (btn1 as unknown as T) : null)),
+    querySelectorAll: (<T = unknown>(selector: string) => (selector === "button" ? ([btn1, btn2, btn3] as unknown as T[]) : [])),
+  };
+
+  let parentModalReceivedEscape = false;
+  const modalOnKeyDown = (e: any) => {
+    if (e.key === "Escape") parentModalReceivedEscape = true;
+  };
+
+  const detach = attachAssetVersionMenuListeners({
+    menu: menuWithButtons,
+    anchor: anchorNode,
+    onClose: () => { closeCount++; },
+    doc: doc as any,
+    win: win as any,
+  });
+  assert.equal(focusedNode, btn1, "initial focus moves to first version button");
+  assert.ok(win.listeners.some(l => l.type === "scroll" && l.capture), "scroll listener must use capture phase to detect modal container scroll");
+  assert.ok(doc.listeners.some(l => l.type === "keydown" && l.capture), "Escape listener must use capture phase to intercept before parent modals");
+
+  // Keyboard navigation across version items.
+  handleVersionMenuKeyDown(makeEvent("keydown", { key: "ArrowDown" }), { menu: menuWithButtons, anchor: anchorNode, onClose: () => closeCount++, activeElement: focusedNode });
+  assert.equal(focusedNode, btn2);
+  handleVersionMenuKeyDown(makeEvent("keydown", { key: "End" }), { menu: menuWithButtons, anchor: anchorNode, onClose: () => closeCount++, activeElement: focusedNode });
+  assert.equal(focusedNode, btn3);
+  handleVersionMenuKeyDown(makeEvent("keydown", { key: "Home" }), { menu: menuWithButtons, anchor: anchorNode, onClose: () => closeCount++, activeElement: focusedNode });
+  assert.equal(focusedNode, btn1);
+
+  // Scroll originating inside menu itself MUST NOT close the menu.
+  dispatchTree(win, makeEvent("scroll", { target: menuWithButtons }));
+  assert.equal(closeCount, 0, "scrolling inside the version list must keep the menu open");
+
+  // Scroll on page or modal scroll container MUST close the menu.
+  dispatchTree(win, makeEvent("scroll", { target: externalScrollBox }));
+  assert.equal(closeCount, 1, "scrolling an external container must close the menu");
+
+  // Pointerdown inside menu or anchor keeps menu open; outside closes it.
+  dispatchTree(doc, makeEvent("pointerdown", { target: btn2 }));
+  assert.equal(closeCount, 1);
+  dispatchTree(doc, makeEvent("pointerdown", { target: outsideElement }));
+  assert.equal(closeCount, 2);
+
+  detach();
+
+  // Empty/temporary menu (no buttons): focuses container, handles Arrow keys safely, and Esc closes without leaking to parent modal.
+  const emptyMenu: VersionMenuDomNode = {
+    contains: target => target === emptyMenu,
+    focus: () => { focusedNode = emptyMenu; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const detachEmpty = attachAssetVersionMenuListeners({
+    menu: emptyMenu,
+    anchor: anchorNode,
+    onClose: () => { closeCount++; },
+    doc: doc as any,
+    win: win as any,
+  });
+  assert.equal(focusedNode, emptyMenu, "empty menu focuses its container when no buttons exist");
+  handleVersionMenuKeyDown(makeEvent("keydown", { key: "ArrowDown" }), { menu: emptyMenu, anchor: anchorNode, onClose: () => closeCount++, activeElement: focusedNode });
+  assert.equal(focusedNode, emptyMenu);
+
+  const escEvent = makeEvent("keydown", { key: "Escape" });
+  dispatchTree(doc, escEvent, modalOnKeyDown);
+  assert.equal(closeCount, 3, "Escape closes even an empty/temporary version menu");
+  assert.equal(escEvent.prevented, true);
+  assert.equal(escEvent.stopped, true);
+  assert.equal(focusedNode, anchorNode, "Escape restores focus back to the anchor element");
+  assert.equal(parentModalReceivedEscape, false, "Escape capture stops before closing a parent modal");
+
+  detachEmpty();
+  assert.equal(doc.listeners.length, 0);
+  assert.equal(win.listeners.length, 0);
+  dispatchTree(win, makeEvent("scroll", { target: externalScrollBox }));
+  assert.equal(closeCount, 3);
+});
+
+test("canChooseAssetVersion hides version menu trigger for temporary entries and library entries without versions", () => {
+  const withVersions = record();
+  const noVersions: LocalLibraryEntry = { localRevision: "r1", entry: { id: "cajado", kind: "object", name: "Cajado", description: "Madeira.", keywords: [], versions: [] } };
+  const tempRef: SceneAssetRef = { id: "t1", mention: "cajado_temp", kind: "object", name: "Cajado", description: "", referenceImages: [], overrides: { instructions: "", referenceImages: [] } };
+  const noVerRef = assetRefFromEntry(noVersions);
+  const withVerRef = assetRefFromEntry(withVersions, "jovem");
+  const missingSourceRef = { ...withVerRef, sourceId: "removido" };
+
+  assert.equal(canChooseAssetVersion(tempRef, [withVersions, noVersions]), false);
+  assert.equal(canChooseAssetVersion(noVerRef, [withVersions, noVersions]), false);
+  assert.equal(canChooseAssetVersion(missingSourceRef, [withVersions, noVersions]), false);
+  assert.equal(canChooseAssetVersion(withVerRef, [withVersions, noVersions]), true);
 });

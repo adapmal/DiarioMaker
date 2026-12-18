@@ -1247,6 +1247,7 @@ export default function StudioVisualMarker({
 
   const selectBackground = (url: string) => {
     commitStructuralDraft(cur => changeStudioBackground(cur, url));
+    setDismissedMismatchForBase(`${url}::${activeSceneImageUrl}`);
     setSubView("marker"); setZoom(1); setNaturalSize(null);
     setStatusMessage("Fundo de edição selecionado. Suas marcações e instruções foram mantidas.");
   };
